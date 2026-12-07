@@ -34,6 +34,7 @@ pub mod cardmem;
 mod hostmem;
 mod vramtrace;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
