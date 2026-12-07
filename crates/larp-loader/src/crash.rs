@@ -859,3 +859,42 @@ mod tests {
         assert_eq!(ctx.0.Rax, 0);
     }
 }
+
+#[cfg(test)]
+mod clwb_loop_tests {
+    use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
+    #[repr(align(32))]
+    struct AlignedCode([u8; 32]);
+
+    #[repr(align(16))]
+    struct AlignedContext(CONTEXT);
+
+    #[test]
+    fn clwb_loop_does_not_overflow_near_u64_max() {
+        // clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13
+        let mut code = AlignedCode([0u8; 32]);
+        let loop_bytes = [
+            0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x76, 0xf3,
+        ];
+        code.0[..loop_bytes.len()].copy_from_slice(&loop_bytes);
+
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+
+        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+        ctx.0.Rip = code.0.as_ptr() as u64;
+        ctx.0.Rax = 0;
+        ctx.0.Rdx = u64::MAX - 63;
+
+        let mut ptrs = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut ctx.0,
+        };
+
+        assert!(unsafe { emulate_amd_only(&mut ptrs) });
+        assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
+        assert_eq!(ctx.0.Rax, 0);
+    }
+}
