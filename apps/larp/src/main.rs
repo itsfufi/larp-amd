@@ -20,6 +20,7 @@ mod package;
 mod pieces;
 mod run;
 mod shader;
+mod startup_report;
 mod subrender;
 mod translate;
 mod ultrawide;
@@ -170,6 +171,12 @@ enum Command {
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
+    /// Report startup timings from the latest play.log without starting the game.
+    StartupReport {
+        /// Use a specific log instead of looking in the usual logs folders.
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -263,6 +270,7 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let own = std::env::current_exe()

@@ -89,6 +89,14 @@ Press **Start game** in the launcher. On first launch (or after clearing the cac
 | **8–10 GB** (RTX 3070, 4060, 4060 Ti 8GB) | Series S (1080p) | `stream_budget = 2500` (auto if unset) |
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | Series S (1080p) | `stream_budget = 1500`, close browsers/overlays |
 
+#### Startup timings
+
+From the package folder, run `bin\larp.exe startup-report` to print a shareable timeline. Under Wine/Proton, invoke the same subcommand with your usual Wine runner from the folder containing `logs/play.log`. The command does not start the game. It finds the newest `logs/play.log` in the usual locations and displays the selected path separately on stderr. Use `--log FILE` for an archived log or a custom launcher directory.
+
+Timings start at the first timestamped line, not at process launch. The queue marker records when earlier pipelines finished being queued, not when pipeline work started. Time after menu input is released can include waiting for the player; the report shows any separately recorded pipeline wait during render setup.
+
+The report includes the build, runtime, console profile, hardware model and memory when the log provides them, but does not include launch arguments, the full environment or raw log lines. The first 3D sample is the first periodic frame report after render setup averaging at least 500 draws per frame. It includes FPS and estimated GPU activity when available. It is a heuristic, **not** the first visible frame of the world. Missing milestones are not inferred, and an incomplete log is not reported as a crash.
+
 ---
 
 ## 3. In-Game Controls
