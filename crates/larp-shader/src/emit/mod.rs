@@ -956,7 +956,7 @@ fn emit_forms(
                 ir::note_still_wide();
             } else {
                 let (again, wide) =
-                    ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res));
+                    ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res, ordinary_analysis));
                 if again.is_ok() && !wide {
                     return again;
                 }
