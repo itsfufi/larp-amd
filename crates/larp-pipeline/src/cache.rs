@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
@@ -22,12 +24,23 @@ impl CacheKey {
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }
+
+    fn bytes(self) -> [u8; 32] {
+        *self.0.as_bytes()
+    }
 }
 
 /// Content-addressed store under the user's cache directory.
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+}
+
+type Inflight = Mutex<HashMap<PathBuf, HashMap<[u8; 32], std::sync::Arc<(Mutex<bool>, Condvar)>>>>;
+
+fn inflight() -> &'static Inflight {
+    static INFLIGHT: OnceLock<Inflight> = OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 impl Cache {
@@ -55,26 +68,68 @@ impl Cache {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
             return Ok(path);
         }
-        let output = converter
-            .convert(input)
-            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
-        let _zone = larp_tracy::zone!("cache: write");
-        let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
-        // Write-then-rename so readers never see partial output.
-        let tmp = tempfile_in(dir);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        let written = file.write_all(&output);
-        drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+
+        let slot = {
+            let mut all = inflight().lock().unwrap_or_else(|e| e.into_inner());
+            let by_root = all.entry(self.root.clone()).or_default();
+            by_root
+                .entry(key.bytes())
+                .or_insert_with(|| std::sync::Arc::new((Mutex::new(false), Condvar::new())))
+                .clone()
+        };
+        let mut working = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *working {
+            if path.is_file() {
+                return Ok(path.clone());
+            }
+            working = slot.1.wait(working).unwrap_or_else(|e| e.into_inner());
         }
-        published?;
-        Ok(path)
+        if path.is_file() {
+            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
+            return Ok(path.clone());
+        }
+        *working = true;
+        drop(working);
+
+        let result = (|| {
+            let output = converter
+                .convert(input)
+                .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+            let _zone = larp_tracy::zone!("cache: write");
+            let dir = path.parent().expect("hashed path has a parent");
+            std::fs::create_dir_all(dir)?;
+            // Write-then-rename so readers never see partial output.
+            let tmp = tempfile_in(dir);
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            let written = file.write_all(&output);
+            drop(file);
+            let published = written.and_then(|()| std::fs::rename(&tmp, &path));
+            match published {
+                Ok(()) => Ok(path.clone()),
+                Err(_) if path.is_file() => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Ok(path.clone())
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(e.into())
+                }
+            }
+        })();
+
+        let mut all = inflight().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(by_root) = all.get_mut(&self.root) {
+            by_root.remove(&key.bytes());
+            if by_root.is_empty() {
+                all.remove(&self.root);
+            }
+        }
+        drop(all);
+        let mut working = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        *working = false;
+        slot.1.notify_all();
+        drop(working);
+        result
     }
 }
 
