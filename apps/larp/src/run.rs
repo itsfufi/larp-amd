@@ -29,6 +29,17 @@ pub fn run(
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
+    // A known build without its first archive beside it stops at System Init with an int3
+    // (exit -2147483645) and no word of why: say it here instead (`package`, issue 1024).
+    if execute && build.is_some() && !crate::package::skipped() {
+        let title_dir = exe
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Some(problem) = crate::package::check(title_dir) {
+            anyhow::bail!("{}", crate::package::explain(title_dir, &problem));
+        }
+    }
 
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -67,6 +78,12 @@ pub fn run(
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    if manifest.is_empty() {
+        println!(
+            "title          no MicrosoftGame.config in {}: is this the game's own folder?",
+            title_dir.display()
+        );
+    }
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
