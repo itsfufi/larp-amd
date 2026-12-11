@@ -117,6 +117,31 @@ fn free(pooled: Arc<Pooled>) {
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
 
+/// Retire one unused allocator per interval to spread the cost of destroying
+/// driver command pools. Only reset allocators with no outstanding leases
+/// enter FREE. The free list normally reuses its newest entry first.
+pub(crate) fn trim_idle(frame: u64) {
+    const CHECK_INTERVAL: u64 = 30;
+    const MAX_IDLE_FRAMES: u64 = 180;
+    if frame % CHECK_INTERVAL != 0 {
+        return;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("LARP_TRIM_IDLE_ALLOCATORS").is_ok_and(|s| s == "1")) {
+        return;
+    }
+    let retired = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        free.iter_mut().find_map(|pool| {
+            let at = pool.iter().position(|p| frame.saturating_sub(lock(p).frame) >= MAX_IDLE_FRAMES)?;
+            Some(pool.remove(at))
+        })
+    };
+    if retired.is_some() {
+        tracing::debug!(frame, "command allocators: retired one idle allocator");
+    }
+}
+
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
