@@ -357,7 +357,6 @@ const STAGED: u32 = 1 << 18;
 /// The view heap's null slot and the end of the title's slots with the
 /// heap every card takes ([`probe_view_limit`] without `LARP_VIEW_HEAP`):
 /// the shader cache's check tool translates with them (`shader_manifest`).
-#[cfg(test)]
 pub(crate) fn portable_view_limits() -> (u32, u32) {
     (PORTABLE_VIEWS - 1, title_end(PORTABLE_VIEWS))
 }

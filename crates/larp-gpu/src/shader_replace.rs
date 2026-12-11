@@ -184,6 +184,15 @@ struct Interface {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
+    // The upstream facial replacement is validated on AMD and the portable
+    // heap build names its null slot directly. Use the translator otherwise.
+    if hash == "0aa7934094794dbf"
+        && (larp_shader::emit::view_heap_limit() != crate::descriptor::host::portable_view_limits().0
+            || !crate::host::on_wine()
+            || !crate::host::host().is_some_and(|h| h.is_amd()))
+    {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     files().get(&(hash.to_owned(), stage))
 }
