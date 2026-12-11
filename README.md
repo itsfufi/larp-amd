@@ -71,6 +71,8 @@ cargo build --release -p larp
 
 Copy `target\release\larp.exe` into the `bin\` folder of a release package. Every `LARP_*` switch is listed in [docs/environment-variables.md](docs/environment-variables.md).
 
+On Linux (Wine/Proton with vkd3d-proton) build with `cargo-xwin` and start with `scripts/run-linux.sh`: see [docs/linux.md](docs/linux.md).
+
 ---
 
 ## Credits and license
