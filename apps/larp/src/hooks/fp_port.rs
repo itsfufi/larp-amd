@@ -307,11 +307,9 @@ unsafe extern "system" fn fp_enforce_restrictions(mgr: *mut u8) {
     unsafe {
         let enforce: EnforceFn = std::mem::transmute(enforce_addr);
         if !enabled {
-            if mgr.add(0x98).cast::<i32>().read() == 2 && set_mode_addr != 0 {
-                let set_mode: SetModeFn = std::mem::transmute(set_mode_addr);
-                set_mode(mgr, 0);
-                mgr.add(0xd8).write(1);
-            }
+            // The game enters view mode 2 on its own (the phone in a vehicle), so it is not forced
+            // back here every frame: that left the phone camera in third person (issue 1). Turning
+            // first person off is handled once, by the toggle-state change above.
             enforce(mgr);
         } else {
             let meta_expr = mgr.add(0x30).cast::<usize>().read();
