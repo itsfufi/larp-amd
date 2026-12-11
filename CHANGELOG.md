@@ -128,6 +128,10 @@ Tested on an RX 7800 XT only.
 - XeSS frame generation can drop for a moment and needs about 400 MB more video memory.
 - Changing the upscaler mode in the game hitches for 3 to 5 seconds.
 - larp uses about 11 GB of RAM.
+- Under Wine/Proton on NVIDIA: no `NVRM: Xid 109 (CTX SWITCH TIMEOUT)` / `CardWait` hang in ray-tracing
+  transitions. In-place structure updates keep `ALLOW_COMPACTION` and leave out only their post-build
+  compacted-size query; its answer comes from the last full build (port of gamingwithhomie/larp pull request
+  1690). `LARP_WINE_AS_UPDATE_QUERY=1` keeps the query; Windows unchanged.
 
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
