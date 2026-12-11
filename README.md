@@ -27,7 +27,7 @@ The release notes list every pull request and commit, the ones left out, and why
 
 Do not report problems with this build on the upstream repository. Use this fork's [issues](https://github.com/itsfufi/larp-amd/issues), and say whether the official 4.6.1 shows the same problem.
 
-**Branches:** `main` is upstream's code, unchanged except for this README. `alpha` is the source of this build.
+**Branches:** `main` is the source of this build, kept equal to `alpha`. The release is built from the commit its tag names. Upstream's code is at [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd).
 
 **How the build is made:**
 - Every pull request's diff, and the LarpCity commits, were checked for malicious code before merging: downloads, network calls, PowerShell/`iex`/`irm`, process launches, registry and Defender changes, DLL loading and binary files. New dependencies were downloaded and read.
