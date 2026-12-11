@@ -14,6 +14,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   10 055–11 220 draws a frame and no `device removed`, the VRAM peak at 8 019 MB on the Series S
   profile, the `12.2 fps` world frame whose 82 ms are two thirds outside the GPU, and the
   `settings.ini` values the layer refuses (`bvh_quality = off`, `upscaler_sharpening = on`).
+- Linux/Proton: host ray tracing turns on without Microsoft's `d3dcompiler_47`. The passes of ours that
+  copy, decode and place the triangles' positions were written with `ByteAddressBuffer` methods, which Wine's
+  built-in `D3DCompile` (vkd3d-shader) lacks (`E5005 Method 'Load4' is not defined`); they now use structured
+  word buffers on the same root views, as the indirect pass does. Not yet tested in the game (#898).
 
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
