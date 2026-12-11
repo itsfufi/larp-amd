@@ -59,6 +59,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |
 | `LARP_SUBMIT_WAIT_INFINITE` | `0`, `1` | `0` | `1`: a synchronous host submission waits for the GPU with no timeout, as before. Default: it waits in 1 s slices and ends the run with the device-removed report when the GPU was lost, instead of hanging. |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
+| `LARP_LANGUAGE` | `auto`, `en`, `de`, `es`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |
 | `LARP_DSTORAGE_FILE_READS` | `<1..64>` | worker count | Caps simultaneous DirectStorage archive reads independently of decompression. Try `2` for a game installed on a slow SSD or hard disk. |
 | `LARP_EXP_OVERLAPPED_READS` | `0`/`off` to disable (takes effect on restart) | on | Experimental: opens the title's archives with `FILE_FLAG_OVERLAPPED`, so the DirectStorage workers' reads of one archive run side by side instead of one at a time (a synchronous handle runs one read at a time). Falls back to the old open if that fails. |
