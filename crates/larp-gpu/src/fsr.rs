@@ -212,6 +212,17 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// Proton marks the driver-provided FSR upgrade with a trailing " *".
+/// Keep that marker in the log, but not in an exact version comparison.
+fn version_matches(requested: &str, advertised: &str) -> bool {
+    let requested = requested.strip_suffix(" *").unwrap_or(requested);
+    let advertised = advertised.strip_suffix(" *").unwrap_or(advertised);
+    advertised == requested
+        || advertised
+            .strip_prefix(requested)
+            .is_some_and(|suffix| suffix.starts_with('.'))
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -239,16 +250,17 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .and_then(|want| {
-            ffx::versions(ffx::CREATE_UPSCALE)
-                .into_iter()
-                .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
-                .map(|(id, name)| {
-                    tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
-                    ffx::OverrideVersion {
-                        header: Header::new(ffx::OVERRIDE_VERSION),
-                        version_id: id,
-                    }
-                })
+            let versions = ffx::versions(ffx::CREATE_UPSCALE);
+            let Some((id, name)) = versions.iter().find(|(_, name)| version_matches(&want, name)) else {
+                let available: Vec<_> = versions.iter().map(|(_, name)| name.as_str()).collect();
+                tracing::warn!(requested = %want, ?available, "FSR: LARP_FSR_VERSION unavailable; using the runtime's default selection");
+                return None;
+            };
+            tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
+            Some(ffx::OverrideVersion {
+                header: Header::new(ffx::OVERRIDE_VERSION),
+                version_id: *id,
+            })
         });
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
@@ -472,4 +484,21 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_matches;
+
+    #[test]
+    fn selects_plain_or_proton_upgraded_fsr_versions() {
+        assert!(version_matches("4.1.1", "4.1.1 *"));
+        assert!(version_matches("4.1.1 *", "4.1.1 *"));
+        assert!(version_matches("4.1.1", "4.1.1"));
+        assert!(version_matches("4.1", "4.1.1 *"));
+        assert!(version_matches("4", "4.1.1 *"));
+        assert!(version_matches("3.1", "3.1.6"));
+        assert!(!version_matches("4.1.1", "4.1.10 *"));
+        assert!(!version_matches("4", "3.1.6"));
+    }
 }
