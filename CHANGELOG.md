@@ -9,6 +9,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A GPU fault or TDR during a synchronous host submission no longer leaves the game hung with no log line in
   release builds: that wait now runs in 1 s slices like every other GPU wait and ends the run with the
   device-removed report. `LARP_SUBMIT_WAIT_INFINITE=1` restores the old wait.
+### Documentation
+- Troubleshooting: a clean run of `2026.12.06-amd-4.3-test1` on an RX 6600 XT (RDNA 2, 8 GiB) with
+  10 055–11 220 draws a frame and no `device removed`, the VRAM peak at 8 019 MB on the Series S
+  profile, the `12.2 fps` world frame whose 82 ms are two thirds outside the GPU, and the
+  `settings.ini` values the layer refuses (`bvh_quality = off`, `upscaler_sharpening = on`).
 
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
