@@ -1999,6 +1999,19 @@ fn create() -> windows::core::Result<Host> {
             std::env::set_var("LARP_NO_LIVE_QUADS", "0");
             tracing::info!("Wine: the AMD lists of LARP_NO_LIVE_QUADS are off (set LARP_NO_LIVE_QUADS to take them)");
         }
+        // Intel (VendorId 0x8086): Intel Arc's shader compiler (igc-default64.dll) crashes
+        // on pixel programs whose killed lanes go on with their quad. `no_live_quads = all`
+        // avoids those crashes (issue 619, 346, 433). Default to all when not set, so Intel
+        // Arc users do not have to discover it. Set here, like the Wine workaround above,
+        // before the first translation reads it. LARP_NO_LIVE_QUADS=0 turns it off.
+        let is_intel = ids.is_some_and(|(vendor, _)| vendor == 0x8086);
+        if is_intel && std::env::var_os("LARP_NO_LIVE_QUADS").is_none() {
+            std::env::set_var("LARP_NO_LIVE_QUADS", "all");
+            tracing::info!(
+                card = %ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default(),
+                "Intel GPU: LARP_NO_LIVE_QUADS defaulted to all (set LARP_NO_LIVE_QUADS=0 to turn it off)"
+            );
+        }
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
         // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
@@ -14049,6 +14062,14 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`).
+    pub(crate) fn is_intel(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x8086)
     }
 
     /// The host adapter's PCI vendor and device id, if the adapter can say.
