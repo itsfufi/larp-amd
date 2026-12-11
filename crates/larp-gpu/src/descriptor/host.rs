@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
-const MADE_STRIPES: usize = 64;
+mod stripes;
+use stripes::Stripes;
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -79,11 +80,12 @@ pub(crate) struct HostHeap {
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
     /// The record (view index and generation) each slot was last made from
-    /// ([`HostHeap::make_from`]). Protected per-slot by `made_locks[index & 63]`
+    /// ([`HostHeap::make_from`]). Protected per slot by the heap's fixed stripe mapping
     /// so all 8 recording threads do not serialize on one global mutex.
+    stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
-    /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
+    /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
@@ -299,7 +301,7 @@ pub(crate) fn probe_view_limit() {
         let Some(host) = host() else { return };
         let fits = |count: u32| {
             // SAFETY: plain heap creation; the heap is released at once.
-            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            let made: windows::core::Result<ID3D12DescriptorHeap> = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::DescriptorHeap); unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -307,7 +309,7 @@ pub(crate) fn probe_view_limit() {
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
-            };
+            } };
             made.is_ok()
         };
         // Every host gets [`PORTABLE_VIEWS`]: the replacement shaders (`shaders/replace`) have this
@@ -357,7 +359,6 @@ const STAGED: u32 = 1 << 18;
 /// The view heap's null slot and the end of the title's slots with the
 /// heap every card takes ([`probe_view_limit`] without `LARP_VIEW_HEAP`):
 /// the shader cache's check tool translates with them (`shader_manifest`).
-#[cfg(test)]
 pub(crate) fn portable_view_limits() -> (u32, u32) {
     (PORTABLE_VIEWS - 1, title_end(PORTABLE_VIEWS))
 }
@@ -391,7 +392,7 @@ impl HostHeap {
                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
             }
             // SAFETY: plain heap creation.
-            let heap = unsafe {
+            let heap = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::DescriptorHeap); unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: kind,
@@ -399,7 +400,7 @@ impl HostHeap {
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
-            };
+            } };
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
             }
@@ -533,6 +534,11 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
             cpu,
@@ -543,7 +549,8 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            stripes,
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -601,7 +608,7 @@ impl HostHeap {
         const BLOCK: u32 = 1 << 16;
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
-        unsafe {
+        { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::DescriptorHeap); unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
@@ -629,7 +636,7 @@ impl HostHeap {
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
-        }
+        } }
         Ok(())
     }
 
@@ -1014,6 +1021,13 @@ pub(crate) mod drawstat {
     }
 }
 
+/// Whether the `failures`-th dynamic-slot refusal is worth a warning line:
+/// the first, and every 1024th after — exhaustion that persists stays
+/// visible in the log without a line per refused take.
+fn dynamic_refusal_due(failures: u64) -> bool {
+    failures == 1 || failures % 1024 == 0
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1052,8 +1066,11 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if dynamic_refusal_due(failures) {
+                tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1202,7 +1219,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[self.stripes.at(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1246,7 +1263,7 @@ impl HostHeap {
             if !shows(index) {
                 continue;
             }
-            let _stripe = self.made_locks[index & (MADE_STRIPES - 1)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let _stripe = self.made_locks[self.stripes.at(index as u32)].0.lock().unwrap_or_else(|e| e.into_inner());
             if !shows(index) {
                 continue;
             }
@@ -1272,7 +1289,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let lock = &self.made_locks[self.stripes.at(index)].0;
         let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1283,6 +1300,34 @@ impl HostHeap {
             }
         };
         f()
+    }
+
+    /// Release only slots whose title resource is dead AND whose placed backing
+    /// belongs to a superseded reservation. A live title view must keep working.
+    pub(super) fn reclaim_pool_views(&self, before: u64, ended: Option<&[u32]>) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let candidate = |key: u64| {
+            key != 0 && key != REMADE_AWAY && (key >> 32) as u32 >> super::KIND_SHIFT == 0
+                && ended.is_none_or(|entries| entries.binary_search(&(key as u32)).is_ok())
+        };
+        let mut reclaimed = 0;
+        for (index, made) in self.made.iter().enumerate() {
+            if !candidate(made.load(Relaxed)) {
+                continue;
+            }
+            self.apart(index as u32, || {
+                let key = made.load(Relaxed);
+                if candidate(key)
+                    && self.kept[index].lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        .and_then(crate::poolheap::generation).is_some_and(|generation| generation < before)
+                    && view_at(key as u32, (key >> 32) as u32).is_none()
+                {
+                    self.unmake(index as u32);
+                    reclaimed += 1;
+                }
+            });
+        }
+        reclaimed
     }
 
     /// Makes host slot `index` null again, as it is before its view is
@@ -1735,7 +1780,7 @@ impl HostHeap {
             }
             return None;
         }
-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
@@ -2048,7 +2093,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[self.stripes.at(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -2089,7 +2134,7 @@ impl HostHeap {
             return (0, 0, 0, 4);
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -2140,7 +2185,7 @@ impl HostHeap {
             );
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -4035,6 +4080,45 @@ fn give_back<T>(
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_released_view_stops_holding_a_superseded_pool() {
+        use windows::core::Interface;
+
+        let host = host().expect("a D3D12 device");
+        let mirror = HostHeap::new(false, 1).expect("a view heap");
+        let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::AliasPool, 65536, 0)
+            .expect("a placed buffer");
+        assert!(crate::poolheap::hold(&buffer, &heap, 1));
+
+        // The title resource is only an identity in the view table.
+        let resource = buffer.as_raw() as usize;
+        let [entry, generation] = crate::descriptor::words_for(View::Shader(resource, None));
+        mirror.raw_at(0, &buffer, 0, 65536);
+        mirror.made[0].store(u64::from(generation) << 32 | u64::from(entry), std::sync::atomic::Ordering::Relaxed);
+        drop(buffer);
+        drop(heap);
+
+        assert_eq!(mirror.reclaim_pool_views(2, None), 0, "the title still owns the view");
+        crate::descriptor::forget(resource);
+        assert_eq!(mirror.reclaim_pool_views(1, None), 0, "the pool is still current");
+        assert_eq!(mirror.reclaim_pool_views(2, Some(&[])), 0, "the entry is outside this batch");
+        assert!(mirror.keeps(0));
+        assert_eq!(mirror.reclaim_pool_views(2, Some(&[entry])), 1);
+        assert!(!mirror.keeps(0));
+        assert_eq!(mirror.reclaim_pool_views(2, None), 0);
+    }
+
+    #[test]
+    fn dynamic_slot_refusals_warn_first_and_every_1024th() {
+        assert!(dynamic_refusal_due(1));
+        assert!(!dynamic_refusal_due(2));
+        assert!(!dynamic_refusal_due(1023));
+        assert!(dynamic_refusal_due(1024));
+        assert!(!dynamic_refusal_due(1025));
+        assert!(dynamic_refusal_due(2048));
+    }
+
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
     /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
@@ -4484,6 +4568,81 @@ mod tests {
             }
         }
     }
+    /// A slot given back and taken again at once keeps what its new taker
+    /// put there: the release takes the old resource before the slot reads
+    /// free, never the new one after (one slot, two threads, many rounds).
+    #[test]
+    fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
+        use std::sync::{Arc, Barrier};
+        const ROUNDS: usize = 20_000;
+        let next = Arc::new(Mutex::new((0u32, vec![true])));
+        let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
+        let barrier = Arc::new(Barrier::new(2));
+        let releaser = {
+            let (next, kept, barrier) = (Arc::clone(&next), Arc::clone(&kept), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let mut retired = Vec::new();
+                for round in 0..ROUNDS {
+                    // The slot is taken and keeps this round's old resource.
+                    *kept[0].lock().unwrap() = Some(2 * round);
+                    next.lock().unwrap().1[0] = true;
+                    barrier.wait();
+                    let mut count = 0;
+                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    assert_eq!(count, 1);
+                    barrier.wait();
+                    // The taker looks at the slot before the next round.
+                    barrier.wait();
+                }
+                retired
+            })
+        };
+        let mut lost = 0;
+        for round in 0..ROUNDS {
+            barrier.wait();
+            // Take the slot as soon as it reads free, and keep a new resource.
+            loop {
+                let mut guard = next.lock().unwrap();
+                if !guard.1[0] {
+                    guard.1[0] = true;
+                    break;
+                }
+                drop(guard);
+                std::hint::spin_loop();
+            }
+            let old = kept[0].lock().unwrap().replace(2 * round + 1);
+            assert_ne!(old, Some(2 * round + 1));
+            barrier.wait();
+            if *kept[0].lock().unwrap() != Some(2 * round + 1) {
+                lost += 1;
+            }
+            barrier.wait();
+        }
+        let retired = releaser.join().unwrap();
+        assert_eq!(lost, 0, "the new taker's resource was taken from it");
+        assert!(retired.iter().all(|r| r % 2 == 0), "a new taker's resource was retired");
+        // Every old resource went exactly once: by the release, or (when the
+        // new taker came first, which the slot's lock orders) never kept.
+        assert!(retired.len() <= ROUNDS);
+    }
+
+    /// Only slots that were taken are emptied and counted, and a range past
+    /// the dynamic slots or one that overflows is cut where they end.
+    #[test]
+    fn give_back_counts_and_empties_only_taken_slots() {
+        let next = Mutex::new((0u32, vec![true, false, true, true]));
+        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
+        let mut count = 0;
+        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        assert_eq!((count, old), (2, vec![2, 4]));
+        assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
+        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
+        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        assert_eq!((count, old), (1, vec![5]));
+        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        assert!(old.is_empty());
+    }
+
     /// A slot given back and taken again at once keeps what its new taker
     /// put there: the release takes the old resource before the slot reads
     /// free, never the new one after (one slot, two threads, many rounds).

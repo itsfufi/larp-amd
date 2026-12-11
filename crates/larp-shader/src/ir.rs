@@ -21,7 +21,7 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
-/// no machine instruction names them.
+/// they name no machine register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reg {
     S(u8),
@@ -32,7 +32,10 @@ pub enum Reg {
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
 pub const EXEC: u8 = 126;
-/// The first scalar code past the machine's (0-127): see [`Reg`].
+/// The first scalar code past the machine's (0-127): see [`Reg`]. Only
+/// scalar ALU instructions (`Fields::Sop`, where `build` writes parked codes
+/// into moves) may carry it and the codes above it; elsewhere the IR refuses
+/// them.
 pub const PARKED: u8 = 128;
 
 /// An SSA value: the content of one register dword (SCC: one bit).
@@ -79,12 +82,45 @@ pub enum Exit {
     Indirect,
 }
 
+/// Inline successor list for a basic block's [`Exit`] (0..=2 edges),
+/// avoiding heap `Vec` allocations during CFG traversals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Successors {
+    items: [usize; 2],
+    len: u8,
+}
+
+impl Successors {
+    #[inline]
+    fn one(b: usize) -> Self {
+        Self { items: [b, 0], len: 1 }
+    }
+}
+
+impl std::ops::Deref for Successors {
+    type Target = [usize];
+    #[inline]
+    fn deref(&self) -> &[usize] {
+        &self.items[..usize::from(self.len)]
+    }
+}
+
+impl IntoIterator for Successors {
+    type Item = usize;
+    type IntoIter = std::iter::Take<std::array::IntoIter<usize, 2>>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter().take(usize::from(self.len))
+    }
+}
+
 impl Exit {
-    pub fn successors(&self) -> Vec<usize> {
+    #[inline]
+    pub fn successors(&self) -> Successors {
         match *self {
-            Exit::Jump(b) => vec![b],
-            Exit::Branch { taken, not_taken } => vec![taken, not_taken],
-            Exit::End | Exit::Indirect => vec![],
+            Exit::Jump(b) => Successors { items: [b, 0], len: 1 },
+            Exit::Branch { taken, not_taken } => Successors { items: [taken, not_taken], len: 2 },
+            Exit::End | Exit::Indirect => Successors { items: [0, 0], len: 0 },
         }
     }
 }
@@ -234,7 +270,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// of those two forms with a constant lane is such a store: lane K of it is a
 /// scalar register by another name. Each (VGPR, lane) gets a register code
 /// the program does not use (the trap temporaries first, then SGPRs it never
-/// names, then codes from [`PARKED`] up, which no machine word can hold), and
+/// names, then codes from [`PARKED`] up, which name no machine register), and
 /// the save and the restore become `s_mov_b32` to and from it. Returns those
 /// moves (index in `list`, destination code, source code) in order, for
 /// `build` to put the codes into the decoded fields. They are then copies for
@@ -272,6 +308,15 @@ fn unspill(
             }
             _ => None,
         }
+    }
+    // Fast path: scalar parking only ever matches `v_writelane_b32` or
+    // `v_readlane_b32`. Skip the full `fields()` + `effects()` pass for the
+    // common case where no lane spill/reload exists.
+    if !list
+        .iter()
+        .any(|inst| matches!(inst.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+    {
+        return Vec::new();
     }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
@@ -709,6 +754,37 @@ thread_local! {
     static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// See [`stall_guard_off`].
+    static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`note_still_wide`].
+    static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
+/// in front of a region that reads lanes and has any loop): for a console wave64 compute
+/// program that the guard leaves at 64 lanes on a host of 32-lane waves, which refuses its
+/// pipeline, so the program would not run at all ([`without_stall_guard`]). A skip in front
+/// of a loop that provably never ends for a wave with no lane is kept either way.
+pub(crate) fn stall_guard_off() -> bool {
+    STALL_GUARD_OFF.get()
+}
+
+/// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
+/// ([`note_still_wide`]).
+pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let before = STALL_GUARD_OFF.replace(true);
+    let wide = STILL_WIDE.replace(false);
+    let r = f();
+    STALL_GUARD_OFF.set(before);
+    (r, STILL_WIDE.replace(wide))
+}
+
+/// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
+pub(crate) fn note_still_wide() {
+    STILL_WIDE.set(true);
+}
+
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let before = GONE.replace(on);
@@ -874,7 +950,7 @@ fn unfit(p: &Program) -> Vec<usize> {
         // the ways a wave with no lane left may go, inside the region: no cycle
         let next = |x: usize| -> Vec<usize> {
             let all = match ways[x] {
-                Some(w) if site.region[w.header] => vec![w.to],
+                Some(w) if site.region[w.header] => Successors::one(w.to),
                 _ => p.blocks[x].exit.successors(),
             };
             all.into_iter().filter(|&t| site.region[t]).collect()
@@ -1170,7 +1246,11 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
+        // A loop that provably never ends for a wave with no lane is always guarded. The
+        // second test (a region that reads lanes and has any loop at all) is a cautious one
+        // that also holds for loops bounded by scalar counters, which end on any wave; it is
+        // left out under `stall_guard_off`.
+        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1515,12 +1595,9 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
         let mut seen = vec![false; blocks.len()];
         let mut stack = vec![from];
         while let Some(b) = stack.pop() {
-            let next = if forward {
-                blocks[b].exit.successors()
-            } else {
-                blocks[b].preds.clone()
-            };
-            for n in next {
+            let succs = blocks[b].exit.successors();
+            let next: &[usize] = if forward { &succs } else { &blocks[b].preds };
+            for &n in next {
                 if inside[n] && !seen[n] {
                     seen[n] = true;
                     stack.push(n);
@@ -1708,8 +1785,10 @@ fn effects(
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
     let (mut r, mut w) = (Vec::new(), Vec::new());
+    // `build` writes parked codes only into the scalar ALU moves `unspill` makes.
+    let allow_parked = matches!(fields, Fields::Sop { .. });
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
-        add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
+        add_regs(op, lanes, allow_parked, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
             reason: "register range out of bounds",
         })
@@ -2029,15 +2108,22 @@ fn atomic_result(data: &Operand, name: &str) -> Operand {
 }
 
 /// Appends the register dwords an operand names; reading `vccz`, `execz`,
-/// `scc` or `lds_direct` reads the register behind it.
-fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
+/// `scc` or `lds_direct` reads the register behind it. Scalar codes from
+/// [`PARKED`] up name parked scalars only where `allow_parked` says so.
+fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, out: &mut Vec<Reg>) -> Result<(), ()> {
     match *op {
         Operand::Scalar { code, .. } if code == gfx10::NULL => {}
         Operand::Scalar { code, dwords } => {
             let end = u16::from(code) + u16::from(dwords);
             // A machine operand ends within the machine's codes, a parked
-            // scalar (`unspill`) within those past them.
-            let limit = if code < PARKED { 128 } else { 256 };
+            // scalar (`unspill`) within those past them. An 8-bit VALU scalar
+            // destination can encode a code past the machine's, which names
+            // no register.
+            let limit = match code {
+                ..PARKED => 128,
+                _ if allow_parked => 256,
+                _ => return Err(()),
+            };
             if end > limit {
                 return Err(());
             }

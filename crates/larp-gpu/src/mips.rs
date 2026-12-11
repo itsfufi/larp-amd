@@ -1735,20 +1735,32 @@ impl Store {
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set (or
-/// not a number), as much as the card's budget leaves ([`Store::trim`]).
+/// not a number), [`KEPT_CAP_MB`]; `off`, as much as the card's budget
+/// leaves ([`Store::trim`]).
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
-        if let Some(bytes) = cap {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
+        match cap {
+            Some(bytes) => tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)"),
+            None => tracing::info!("kept mip levels: as many as the card's budget leaves (LARP_KEPT_MIPS_MB=off)"),
         }
         cap
     })
 }
 
+/// The default cap. Uncapped, the store fills the card up to the layer's
+/// memory target (0.5-1.1 GB kept on a 12 GB card); at 256 MiB an RX 7700 XT
+/// ran 0.75 GB lower in a 50-minute session with fewer long frames (over
+/// 100 ms: 0.9 a minute against 3.6), the median frame 0.9 ms longer.
+const KEPT_CAP_MB: u64 = 256;
+
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
-    let mb: u64 = value?.trim().parse().ok()?;
+    let value = value.map(str::trim).unwrap_or("");
+    if value.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let mb: u64 = value.parse().unwrap_or(KEPT_CAP_MB);
     Some(mb.min(1 << 20) << 20)
 }
 
@@ -1757,11 +1769,14 @@ mod kept_cap_tests {
     use super::parse_kept_cap;
 
     #[test]
-    fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
-        assert_eq!(parse_kept_cap(None), None);
-        assert_eq!(parse_kept_cap(Some("")), None);
-        assert_eq!(parse_kept_cap(Some("lots")), None);
-        assert_eq!(parse_kept_cap(Some("-1")), None);
+    fn the_cap_is_megabytes_unset_or_unreadable_is_the_default_and_off_is_none() {
+        let default = Some(super::KEPT_CAP_MB << 20);
+        assert_eq!(parse_kept_cap(None), default);
+        assert_eq!(parse_kept_cap(Some("")), default);
+        assert_eq!(parse_kept_cap(Some("lots")), default);
+        assert_eq!(parse_kept_cap(Some("-1")), default);
+        assert_eq!(parse_kept_cap(Some("off")), None);
+        assert_eq!(parse_kept_cap(Some(" OFF ")), None);
         assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
@@ -1774,10 +1789,73 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The latest title frame checked by a submission, plus one. Zero means
+/// no submission has checked the store yet.
+static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Check the store at the first submission of each title frame. New kept
+/// textures enforce the same limit in `Store::release`. The caller holds
+/// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
+        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+    }
+}
+
+fn trim_store_for_submission(
+    mips: &Mutex<Option<Mips>>,
+    trimmed: &AtomicU64,
+    frame: impl FnOnce() -> u64,
+    trim: impl FnOnce(&mut Store),
+) {
+    let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
+    // The frame may have advanced while we waited for the store.
+    let checked = frame() + 1;
+    if trimmed.load(Relaxed) < checked {
+        trim(&mut mips.get_or_insert_with(Mips::default).store);
+        trimmed.store(checked, Relaxed);
+    }
+}
+
+#[test]
+fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let mut checks = 0;
+    for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
+        trim_store_for_submission(&mips, &trimmed, || frame, |_| checks += 1);
+    }
+    assert_eq!(checks, 3);
+}
+
+#[test]
+fn concurrent_mip_submissions_recheck_under_the_store_lock() {
+    let mips = Mutex::new(None);
+    let trimmed = AtomicU64::new(0);
+    let frame = AtomicU64::new(0);
+    let checks = AtomicU64::new(0);
+    let ready = std::sync::Barrier::new(3);
+    let wait = std::sync::Barrier::new(3);
+
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                // Both callers miss the fast path in frame zero.
+                assert!(trimmed.load(Relaxed) <= frame.load(Relaxed));
+                ready.wait();
+                wait.wait();
+                trim_store_for_submission(&mips, &trimmed, || frame.load(Relaxed), |_| {
+                    checks.fetch_add(1, Relaxed);
+                });
+            });
+        }
+        ready.wait();
+        frame.store(1, Relaxed);
+        wait.wait();
+    });
+
+    assert_eq!(checks.load(Relaxed), 1);
+    assert_eq!(trimmed.load(Relaxed), 2);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

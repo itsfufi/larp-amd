@@ -65,6 +65,8 @@ const MB_X2: u32 = 1 << 4;
 struct Bindings {
     // Map of virtual key code -> button bit
     buttons: Vec<(u8, u32)>,
+    // True when controls.ini selects the upstream Classic PC layout.
+    classic: bool,
     left_trigger_vk: u8,
     right_trigger_vk: u8,
     move_up: u8,
@@ -149,7 +151,7 @@ fn parse_vk(name: &str) -> Option<u8> {
     }
 }
 
-fn parse_ini_text(text: &str) -> HashMap<String, String> {
+pub(super) fn parse_ini_text(text: &str) -> HashMap<String, String> {
     let mut custom = HashMap::new();
     for line in text.trim_start_matches('\u{FEFF}').lines() {
         let t = line.split([';', '#']).next().unwrap_or("").trim();
@@ -176,6 +178,79 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
         0x12 => keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)),
         _ => keys.iter().any(|k| k.virtual_key == vk),
     }
+}
+
+/// Builds the default bindings table for one layout, with `controls.ini`
+/// entries in `custom` overriding the defaults. `classic` selects the
+/// upstream Classic PC preset (issue #946) instead of this fork's layout.
+fn layout_buttons(classic: bool, custom: HashMap<String, String>) -> Vec<(u8, u32)> {
+    let key_for = |names: &[&str], default: u8| -> Vec<u8> {
+        for &name in names {
+            if let Some(raw) = custom.get(name) {
+                let parsed: Vec<u8> = raw
+                    .split(',')
+                    .filter_map(|part| parse_vk(part.trim()))
+                    .collect();
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        vec![default]
+    };
+    // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
+    // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
+    // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
+    let mut buttons: Vec<(u8, u32)> = Vec::new();
+    let mut push_bind = |names: &[&str], default: u8, bit: u32| {
+        for vk in key_for(names, default) {
+            buttons.push((vk, bit));
+        }
+    };
+    push_bind(&["menu", "start"], 0x1B, MENU);
+    push_bind(&["pause"], b'P', MENU);
+    push_bind(&["view", "back", "select"], b'V', VIEW);
+    push_bind(&["map"], b'M', if classic { VIEW } else { MENU });
+    if classic {
+        // Classic PC (upstream larpcity/larp preset): the game's own actions
+        // line up with the keycaps the key-cap prompts show. Sprint is the
+        // L3 stick click, the jump / handbrake action is A on Space, crouch
+        // / back is B on Ctrl (Backspace already sends B), melee is X on the
+        // B key, and focus / special is the LS + RS chord on CapsLock.
+        push_bind(&["sprint"], 0x10, LEFT_STICK);
+        push_bind(&["a", "jump"], 0x20, A);
+        push_bind(&["x", "melee"], b'B', X);
+        push_bind(&["b", "reload", "crouch"], 0x11, B);
+    } else {
+        push_bind(&["a", "sprint"], 0x10, A);
+        push_bind(&["x", "jump"], 0x20, X);
+        push_bind(&["b", "reload"], b'R', B);
+        push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
+    }
+    push_bind(&["cancel"], 0x08, B);
+    push_bind(&["y", "enter_vehicle"], b'F', Y);
+    push_bind(&["interact"], b'E', RIGHT);
+    push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
+    push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
+    push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
+    push_bind(&["dpadup", "dpad_up"], 0x26, UP);
+    push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
+    push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
+    push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    if classic {
+        // Classic PC: focus / special is the LS + RS chord on CapsLock. One
+        // key carrying two bits is fine: the pad fold ORs every row that
+        // matches a pressed key, same shape as a multi-key bind.
+        for vk in key_for(&["focus"], 0x14) {
+            buttons.push((vk, LEFT_STICK));
+            buttons.push((vk, RIGHT_STICK));
+        }
+    }
+    buttons.push((b'1', UP));
+    buttons.push((b'2', DOWN));
+    buttons.push((b'3', LEFT));
+    buttons.push((b'4', RIGHT));
+    buttons
 }
 
 fn load_config() -> &'static Bindings {
@@ -217,8 +292,10 @@ fn load_config() -> &'static Bindings {
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("controls.ini"));
         }
-        for path in candidates {
-            if let Ok(text) = std::fs::read_to_string(&path) {
+        let mut tried: Vec<String> = Vec::new();
+        for path in &candidates {
+            tried.push(path.display().to_string());
+            if let Ok(text) = std::fs::read_to_string(path) {
                 custom = parse_ini_text(&text);
                 tracing::info!(
                     path = %path.display(),
@@ -227,6 +304,12 @@ fn load_config() -> &'static Bindings {
                 );
                 break;
             }
+        }
+        if custom.is_empty() {
+            tracing::warn!(
+                searched = %tried.join("; "),
+                "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your Larp folder (next to options.ini), or set LARP_CONTROLS_INI to its full path"
+            );
         }
 
         if let Some(v) = custom
@@ -253,56 +336,40 @@ fn load_config() -> &'static Bindings {
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
         VEHICLE_AUTO_CENTER.store(auto_center, Ordering::Relaxed);
 
-        let key_for = |names: &[&str], default: u8| -> Vec<u8> {
+        // Controls profile: `profile = classic` in controls.ini switches the
+        // default bindings to the upstream Classic PC layout; explicit bindings
+        // still override either layout's defaults.
+        let classic = custom
+            .get("profile")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("classic"));
+        if let Some(raw) = custom.get("profile") {
+            let name = raw.trim().to_ascii_lowercase();
+            if name == "classic" {
+                tracing::info!("controls: Classic PC layout (profile = classic)");
+            } else if name != "modern" && name != "custom" {
+                tracing::warn!(
+                    value = name,
+                    "controls: unknown profile keeps the modern layout"
+                );
+            }
+        }
+        // The map is a handful of entries; copying it keeps `custom` alive for
+        // the trigger / movement lookups below.
+        let buttons = layout_buttons(classic, custom.clone());
+
+        let single_key = |names: &[&str], default: u8| -> u8 {
             for &name in names {
                 if let Some(raw) = custom.get(name) {
-                    let parsed: Vec<u8> = raw
+                    let first = raw
                         .split(',')
                         .filter_map(|part| parse_vk(part.trim()))
-                        .collect();
-                    if !parsed.is_empty() {
-                        return parsed;
+                        .next();
+                    if first.is_some() {
+                        return first.unwrap();
                     }
                 }
             }
-            vec![default]
-        };
-
-        // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
-        // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
-        // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
-        let mut buttons: Vec<(u8, u32)> = Vec::new();
-        let mut push_bind = |names: &[&str], default: u8, bit: u32| {
-            for vk in key_for(names, default) {
-                buttons.push((vk, bit));
-            }
-        };
-        push_bind(&["menu", "start"], 0x1B, MENU);
-        push_bind(&["pause"], b'P', MENU);
-        push_bind(&["view", "back", "select"], b'V', VIEW);
-        push_bind(&["map"], b'M', MENU);
-        push_bind(&["a", "sprint"], 0x10, A);
-        push_bind(&["confirm"], 0x0D, A);
-        push_bind(&["x", "jump"], 0x20, X);
-        push_bind(&["b", "reload"], b'R', B);
-        push_bind(&["cancel"], 0x08, B);
-        push_bind(&["y", "enter_vehicle"], b'F', Y);
-        push_bind(&["interact"], b'E', RIGHT);
-        push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
-        push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
-        push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
-        push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
-        push_bind(&["dpadup", "dpad_up"], 0x26, UP);
-        push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
-        push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
-        push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
-        buttons.push((b'1', UP));
-        buttons.push((b'2', DOWN));
-        buttons.push((b'3', LEFT));
-        buttons.push((b'4', RIGHT));
-
-        let single_key = |names: &[&str], default: u8| -> u8 {
-            key_for(names, default).into_iter().next().unwrap_or(default)
+            default
         };
 
         tracing::info!(
@@ -315,6 +382,7 @@ fn load_config() -> &'static Bindings {
 
         Bindings {
             buttons,
+            classic,
             left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
             right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
             move_up: single_key(&["moveup", "move_up"], b'W'),
@@ -602,7 +670,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         0
     };
     if mb & MB_MIDDLE != 0 {
-        buttons |= RIGHT_STICK;
+        // Classic PC keeps look-behind on the C key, so the middle click
+        // serves take cover (RB); the modern layout uses it as R3.
+        buttons |= if cfg.classic { RIGHT_SHOULDER } else { RIGHT_STICK };
     }
     if mb & MB_X1 != 0 {
         buttons |= LEFT_SHOULDER;
@@ -689,5 +759,45 @@ mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+    }
+
+    #[test]
+    fn classic_profile_moves_actions_to_the_games_own_keycaps() {
+        let binds = layout_buttons(true, HashMap::new());
+        assert!(binds.contains(&(0x10, LEFT_STICK)), "classic: Shift sends L3 (sprint)");
+        assert!(binds.contains(&(0x20, A)), "classic: Space sends A (jump / handbrake)");
+        assert!(binds.contains(&(0x11, B)), "classic: Ctrl sends B (crouch / back)");
+        assert!(binds.contains(&(b'B', X)), "classic: B key sends X (melee)");
+        assert!(binds.contains(&(0x14, LEFT_STICK)), "classic: CapsLock focus chord, part 1");
+        assert!(binds.contains(&(0x14, RIGHT_STICK)), "classic: CapsLock focus chord, part 2");
+        assert!(binds.contains(&(b'M', VIEW)), "classic: M opens the map via View");
+    }
+
+    #[test]
+    fn modern_profile_keeps_its_own_defaults() {
+        let binds = layout_buttons(false, HashMap::new());
+        assert!(binds.contains(&(0x10, A)), "modern: Shift sends A");
+        assert!(binds.contains(&(0x20, X)), "modern: Space sends X");
+        assert!(binds.contains(&(b'M', MENU)), "modern: M sends Menu");
+        assert!(
+            !binds.iter().any(|(vk, _)| *vk == 0x14),
+            "modern: CapsLock stays unbound"
+        );
+        assert!(
+            !binds.iter().any(|(vk, bit)| *vk == b'B' && *bit == X),
+            "modern: the B key is not melee"
+        );
+    }
+
+    #[test]
+    fn explicit_binding_beats_the_profile_default() {
+        let mut custom: HashMap<String, String> = HashMap::new();
+        custom.insert("sprint".to_string(), "CTRL".to_string());
+        let binds = layout_buttons(true, custom);
+        assert!(binds.contains(&(0x11, LEFT_STICK)), "classic: sprint = CTRL wins");
+        assert!(
+            !binds.contains(&(0x10, LEFT_STICK)),
+            "explicit: sprint = CTRL replaces Shift, the default key is gone"
+        );
     }
 }

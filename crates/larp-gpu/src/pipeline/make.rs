@@ -23,11 +23,13 @@
 //! one run, the size of the blobs on disk), for the few thousand a
 //! session draws with.
 //!
-//! A compute pipeline is kept from its making on, as the title holds its
-//! own: it creates each of its few thousand before its world. They are the
+//! A compute pipeline dispatches of earlier runs asked for is kept from its
+//! making on (the title creates each of its few thousand before its world);
+//! the others, half of them on an RX 7700 XT, are released as graphics ones
+//! are, for the driver's memory each holds ([`keep_compute`]). They are the
 //! slowest to make again from a blob, a thread that dispatches with one not
-//! made makes it itself, and a dispatch dropped meanwhile loses what later
-//! passes and frames read ([`Pending::lasting`]).
+//! made makes it itself, and a dispatch waits for it, as one dropped
+//! meanwhile loses what later passes and frames read ([`Pending::lasting`]).
 //!
 //! With `LARP_PIPELINE_HOLD=drawn` ([`hold_drawn`]) the title is held only
 //! for the pipelines draws and dispatches of earlier runs asked for (the
@@ -163,7 +165,11 @@ impl Pending {
         // One a draw of an earlier run asked for is made and kept, as if
         // asked for already ([`drawn_before`]).
         let drawn = !self.computes() && drawn_before(&self.key);
-        let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // A compute pipeline dispatches of earlier runs asked for is kept as
+        // one drawn is; the rest are made only for their blobs and released
+        // ([`keep_compute`]), made again when a dispatch asks.
+        let kept_compute = self.computes() && keep_compute(&self.key);
+        let warming = !drawn && !kept_compute && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -183,7 +189,7 @@ impl Pending {
             }
             made = host();
         }
-        let compute = made.is_some() && self.computes();
+        let compute = made.is_some() && kept_compute;
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -229,15 +235,19 @@ impl Pending {
     /// Whether a `drawn` hold makes it before the title gets its input
     /// ([`hold_drawn`]): a graphics pipeline draws of earlier runs asked
     /// for, a compute pipeline dispatches of earlier runs asked for, and
-    /// every compute pipeline while no dispatch is listed (a list of the
-    /// builds before this). A dispatch with a compute pipeline not made
+    /// every compute pipeline while fewer than [`DISPATCHED_LIST_MIN`]
+    /// dispatches are listed (a list of the builds before this, or of a run
+    /// that hardly dispatched). A dispatch with a compute pipeline not made
     /// waits for it whatever it costs (what it writes is read by later
     /// passes and frames, [`Pending::lasting`]); with the list those are
-    /// the few the earlier runs did not dispatch.
+    /// the few the earlier runs did not dispatch. With a list of one entry
+    /// the world's loading waited 0.3 to 3 s for each of its compute
+    /// pipelines in turn under Wine, which stood as a freeze of minutes;
+    /// `LARP_PIPELINE_HOLD_COMPUTE=all` makes every compute pipeline first
+    /// whatever the list ([`hold_every_compute`]).
     fn first_lane(&self) -> bool {
         if self.computes() {
-            let dispatched = dispatched_list();
-            dispatched.is_empty() || dispatched.contains(&self.key)
+            compute_first(hold_every_compute(), dispatched_list(), &self.key)
         } else {
             drawn_before(&self.key)
         }
@@ -389,6 +399,22 @@ fn drawn_list() -> &'static HashSet<String> {
 
 /// The keys of the compute pipelines dispatches of earlier runs asked for
 /// (empty with `LARP_KEEP_DRAWN` off), read once.
+/// Whether a compute pipeline is kept from its making on: one dispatches of
+/// earlier runs asked for, every one while no dispatch is listed, and every
+/// one with `LARP_KEEP_COMPUTE=all`. On an RX 7700 XT the 2,682 compute
+/// pipelines a drive made held 471 MB of the card's memory in the driver
+/// (`crate::vramtrace`); 1,341 of them were ever dispatched. One released is
+/// made again from its blob when a dispatch asks, and the dispatch waits for
+/// it ([`Pending::lasting`]); it is listed for the next start then.
+fn keep_compute(key: &str) -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("LARP_KEEP_COMPUTE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"))) {
+        return true;
+    }
+    let dispatched = dispatched_list();
+    dispatched.is_empty() || dispatched.contains(key)
+}
+
 fn dispatched_list() -> &'static HashSet<String> {
     static DISPATCHED: OnceLock<HashSet<String>> = OnceLock::new();
     DISPATCHED.get_or_init(|| if keep_drawn() { super::created::dispatched() } else { HashSet::new() })
@@ -418,7 +444,7 @@ fn dispatched_list() -> &'static HashSet<String> {
 ///   ([`Pending::lasting`]).
 ///
 /// `drawn` stands as `all` when the drawn list has fewer than
-/// [`DRAWN_HOLD_MIN`] entries (a first run, `LARP_KEEP_DRAWN=0`): the world
+/// [`drawn_hold_min`] entries (a first run, `LARP_KEEP_DRAWN=0`): the world
 /// would start with most of what it draws not made.
 fn hold_drawn() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -428,10 +454,11 @@ fn hold_drawn() -> bool {
             return false;
         }
         let drawn = drawn_list().len();
-        if drawn < DRAWN_HOLD_MIN {
+        let needed = drawn_hold_min();
+        if drawn < needed {
             tracing::warn!(
                 drawn,
-                needed = DRAWN_HOLD_MIN,
+                needed,
                 keep_drawn = keep_drawn(),
                 "pipelines: LARP_PIPELINE_HOLD=drawn, but the drawn list is too short; the title is held until every \
                  queued pipeline is made"
@@ -442,7 +469,7 @@ fn hold_drawn() -> bool {
         tracing::info!(
             drawn,
             dispatched,
-            every_compute_pipeline = dispatched == 0,
+            every_compute_pipeline = hold_every_compute() || dispatched < DISPATCHED_LIST_MIN,
             background_workers = background_workers(),
             "pipelines: the title is held for the pipelines draws and dispatches of earlier runs asked for, the \
              rest is made after it in the background (LARP_PIPELINE_HOLD=drawn)"
@@ -453,6 +480,53 @@ fn hold_drawn() -> bool {
 
 /// Entries the drawn list needs for a `drawn` hold ([`hold_drawn`]).
 const DRAWN_HOLD_MIN: usize = 200;
+
+/// Entries the dispatched list needs before a `drawn` hold makes only the
+/// compute pipelines it names ([`Pending::first_lane`]); with fewer it
+/// makes every compute pipeline.
+const DISPATCHED_LIST_MIN: usize = 200;
+
+/// `LARP_PIPELINE_HOLD_COMPUTE` (`dispatched`, the default, or `all`):
+/// whether a `drawn` hold makes every compute pipeline, not only those the
+/// dispatched list names ([`Pending::first_lane`]). Under Wine one made in
+/// play costs the title 0.3 to 4 s on its own thread, and a world's
+/// loading meets them one after another.
+/// Whether a `drawn` hold makes the compute pipeline `key` first
+/// ([`Pending::first_lane`]): every one with `every`
+/// (`LARP_PIPELINE_HOLD_COMPUTE=all`) or a dispatched list shorter than
+/// [`DISPATCHED_LIST_MIN`], else those the list names.
+fn compute_first(every: bool, dispatched: &HashSet<String>, key: &str) -> bool {
+    every || dispatched.len() < DISPATCHED_LIST_MIN || dispatched.contains(key)
+}
+
+fn hold_every_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_hold_every_compute(std::env::var("LARP_PIPELINE_HOLD_COMPUTE").ok().as_deref()))
+}
+
+fn parse_hold_every_compute(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("all"))
+}
+
+/// `LARP_PIPELINE_HOLD_MIN` (default [`DRAWN_HOLD_MIN`]): the entries the
+/// drawn list needs for a `drawn` hold. `0` holds for the first lane even
+/// with no list (every compute pipeline and what the title asks for), for
+/// hosts where making the whole list takes hours (Wine after a change to
+/// the translation); draws then wait for, or with `LARP_PIPELINE_WAIT_MS`
+/// drop, the graphics pipelines not made yet.
+fn drawn_hold_min() -> usize {
+    parse_drawn_hold_min(std::env::var("LARP_PIPELINE_HOLD_MIN").ok().as_deref())
+}
+
+fn parse_drawn_hold_min(value: Option<&str>) -> usize {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return DRAWN_HOLD_MIN;
+    };
+    value.parse::<usize>().unwrap_or_else(|_| {
+        tracing::warn!(value, default = DRAWN_HOLD_MIN, "pipelines: LARP_PIPELINE_HOLD_MIN is not a count; the default is taken");
+        DRAWN_HOLD_MIN
+    })
+}
 
 fn parse_hold_drawn(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim().eq_ignore_ascii_case("drawn"))
@@ -2023,6 +2097,34 @@ mod tests {
         assert_eq!(parse_background_workers(Some(" 4 ")), 4);
         assert_eq!(parse_background_workers(Some("0")), 1);
         assert_eq!(parse_background_workers(Some("99")), 32);
+    }
+
+    #[test]
+    fn drawn_hold_min_defaults_and_takes_zero() {
+        assert_eq!(parse_drawn_hold_min(None), DRAWN_HOLD_MIN);
+        assert_eq!(parse_drawn_hold_min(Some("x")), DRAWN_HOLD_MIN);
+        assert_eq!(parse_drawn_hold_min(Some(" 0 ")), 0);
+        assert_eq!(parse_drawn_hold_min(Some("50")), 50);
+    }
+
+    #[test]
+    fn compute_first_by_the_list_and_its_length() {
+        let list = |n: usize| (0..n).map(|i| format!("k{i}")).collect::<HashSet<String>>();
+        // A list shorter than the minimum counts as none: every compute pipeline is first.
+        assert!(compute_first(false, &list(0), "other"));
+        assert!(compute_first(false, &list(DISPATCHED_LIST_MIN - 1), "other"));
+        // A full list names the first ones.
+        assert!(!compute_first(false, &list(DISPATCHED_LIST_MIN), "other"));
+        assert!(compute_first(false, &list(DISPATCHED_LIST_MIN), "k0"));
+        // `all` makes every one first whatever the list.
+        assert!(compute_first(true, &list(DISPATCHED_LIST_MIN), "other"));
+    }
+
+    #[test]
+    fn hold_every_compute_only_for_all() {
+        assert!(!parse_hold_every_compute(None));
+        assert!(!parse_hold_every_compute(Some("dispatched")));
+        assert!(parse_hold_every_compute(Some(" All ")));
     }
 
     #[test]

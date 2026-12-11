@@ -150,7 +150,8 @@ impl Drop for Runtime {
         let Some(api) = ffx::api() else { return };
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
-        let result = unsafe { (api.destroy)(context, std::ptr::null()) };
+        // Traced as its making is, so the tracer's sum for the contexts is what they hold now.
+        let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.destroy)(context, std::ptr::null()) } };
         if result != ffx::OK {
             tracing::warn!(result, "FSR: a context could not be destroyed");
         }
@@ -211,6 +212,17 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// Proton marks the driver-provided FSR upgrade with a trailing " *".
+/// Keep that marker in the log, but not in an exact version comparison.
+fn version_matches(requested: &str, advertised: &str) -> bool {
+    let requested = requested.strip_suffix(" *").unwrap_or(requested);
+    let advertised = advertised.strip_suffix(" *").unwrap_or(advertised);
+    advertised == requested
+        || advertised
+            .strip_prefix(requested)
+            .is_some_and(|suffix| suffix.starts_with('.'))
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -238,16 +250,17 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .and_then(|want| {
-            ffx::versions(ffx::CREATE_UPSCALE)
-                .into_iter()
-                .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
-                .map(|(id, name)| {
-                    tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
-                    ffx::OverrideVersion {
-                        header: Header::new(ffx::OVERRIDE_VERSION),
-                        version_id: id,
-                    }
-                })
+            let versions = ffx::versions(ffx::CREATE_UPSCALE);
+            let Some((id, name)) = versions.iter().find(|(_, name)| version_matches(&want, name)) else {
+                let available: Vec<_> = versions.iter().map(|(_, name)| name.as_str()).collect();
+                tracing::warn!(requested = %want, ?available, "FSR: LARP_FSR_VERSION unavailable; using the runtime's default selection");
+                return None;
+            };
+            tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
+            Some(ffx::OverrideVersion {
+                header: Header::new(ffx::OVERRIDE_VERSION),
+                version_id: *id,
+            })
         });
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
@@ -275,7 +288,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     memory("right before the FSR context is made");
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) } };
     memory("right after the FSR context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
@@ -366,6 +379,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
+        crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
@@ -400,6 +415,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            crate::cardzones::own(list, "layer: FSR upscaler");
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
@@ -470,4 +486,21 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_matches;
+
+    #[test]
+    fn selects_plain_or_proton_upgraded_fsr_versions() {
+        assert!(version_matches("4.1.1", "4.1.1 *"));
+        assert!(version_matches("4.1.1 *", "4.1.1 *"));
+        assert!(version_matches("4.1.1", "4.1.1"));
+        assert!(version_matches("4.1", "4.1.1 *"));
+        assert!(version_matches("4", "4.1.1 *"));
+        assert!(version_matches("3.1", "3.1.6"));
+        assert!(!version_matches("4.1.1", "4.1.10 *"));
+        assert!(!version_matches("4", "3.1.6"));
+    }
 }

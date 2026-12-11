@@ -162,6 +162,67 @@ fn hook(hwnd: HWND) {
     }
     super::theme::apply(hwnd);
     super::gameinput::mnk::register_raw_mouse(hwnd);
+    // SAFETY: a timer of ours on a window of this thread ([`idle_cursor`]).
+    unsafe { wm::SetTimer(hwnd, CURSOR_TIMER, 500, None) };
+}
+
+/// The timer that hides a still cursor over the title's window
+/// ([`idle_cursor`]); "LARP", so no title's own timer id meets it.
+const CURSOR_TIMER: usize = 0x4C41_5250;
+
+/// How long the mouse has to stay still before its cursor goes.
+const CURSOR_IDLE: Duration = Duration::from_secs(2);
+
+/// When the mouse last moved (ms since [`cursor_clock`]'s start) and where
+/// to (the message's packed client position): a `WM_MOUSEMOVE` that names
+/// the same place, as Windows sends after other changes, is no move.
+static CURSOR_MOVED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CURSOR_AT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+
+fn cursor_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Whether the mouse has been still for [`CURSOR_IDLE`].
+fn cursor_idle() -> bool {
+    cursor_clock().saturating_sub(CURSOR_MOVED_AT.load(Ordering::Relaxed)) >= CURSOR_IDLE.as_millis() as u64
+}
+
+/// A console title has no cursor: played with a controller, the window's
+/// arrow stayed in the middle of the picture. The cursor over the title's
+/// window now goes after [`CURSOR_IDLE`] without a mouse move and comes
+/// back with the next one; a captured mouse (`mnk`) hides it as before.
+/// `Some` answers the message.
+fn idle_cursor(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    match message {
+        wm::WM_MOUSEMOVE => {
+            if CURSOR_AT.swap(lparam, Ordering::Relaxed) != lparam {
+                CURSOR_MOVED_AT.store(cursor_clock(), Ordering::Relaxed);
+            }
+            None
+        }
+        wm::WM_SETCURSOR if (lparam & 0xffff) == wm::HTCLIENT as isize && cursor_idle() => {
+            // SAFETY: a plain cursor call on the window's thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            Some(1)
+        }
+        wm::WM_TIMER if wparam == CURSOR_TIMER => {
+            // SAFETY: plain queries and a cursor call on the window's thread.
+            unsafe {
+                let mut at = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+                if cursor_idle()
+                    && wm::GetForegroundWindow() == hwnd
+                    && wm::GetCursorPos(&mut at) != 0
+                    && wm::WindowFromPoint(at) == hwnd
+                {
+                    wm::SetCursor(std::ptr::null_mut());
+                }
+            }
+            Some(0)
+        }
+        _ => None,
+    }
 }
 
 /// Mouse and keyboard's share of the window's messages
@@ -171,6 +232,28 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     if !mnk::enabled() {
         return None;
     }
+    // The world map with the mouse (`crate::mapmouse`) sees the mouse's
+    // messages; the wheel zooms the map while it is open and is the
+    // `WheelUp` / `WheelDown` keys elsewhere. The title still gets them.
+    if matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    ) {
+        crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+    } else if message == wm::WM_KILLFOCUS {
+        crate::mapmouse::on_focus_lost();
+    }
+    if message == wm::WM_MOUSEWHEEL && !crate::mapmouse::is_map_active() {
+        mnk::wheel_moved((wparam >> 16) as u16 as i16);
+    }
     match message {
         wm::WM_INPUT if mnk::mouse_captured() => {
             mnk::on_raw_input(lparam);
@@ -179,7 +262,7 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
         wm::WM_SETCURSOR if mnk::native_mouse_enabled() && (lparam & 0xffff) == wm::HTCLIENT as isize => {
             // SAFETY: plain cursor calls on the window's thread.
             unsafe {
-                wm::SetCursor(if mnk::mouse_captured() {
+                wm::SetCursor(if mnk::cursor_hidden() {
                     std::ptr::null_mut()
                 } else {
                     wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
@@ -242,6 +325,9 @@ extern "system" fn window_proc(
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
+    }
+    if let Some(answer) = idle_cursor(hwnd, message, wparam, lparam) {
+        return answer;
     }
     // Darner's mouse and keyboard (`LARP_MNK=1`) take the window's mouse and key messages
     // in place of the built-in mouse and keyboard, which then sees none of them.
@@ -358,6 +444,8 @@ pub fn wait_for_previous() {
 fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // The log's queued lines, before the process ends without a word.
+    larp_core::logging::flush();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

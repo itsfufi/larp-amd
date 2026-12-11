@@ -5,7 +5,10 @@
 //!   on RTX 30-series GPUs.
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
+//!   A file named in a folder's `disabled.txt` is skipped; every outcome goes to
+//!   [`larp_core::mods`] for the settings menu.
 
+use larp_core::mods::{self as registry, Status};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,12 +22,29 @@ pub fn mfg_loaded() -> bool {
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_NAME, GetLastError};
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+    };
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: NUL-terminated UTF-16 path.
-    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    let path = std::path::absolute(path).map_err(|error| {
+        error
+            .raw_os_error()
+            .map_or(ERROR_INVALID_NAME, |code| code as u32)
+    })?;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Absolute, NUL-terminated UTF-16 path.
+    let handle = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        )
+    };
     if handle.is_null() {
         Err(unsafe { GetLastError() })
     } else {
@@ -77,11 +97,13 @@ pub fn load_mfg() {
     match load_library(&dll) {
         Ok(()) => {
             MFG_LOADED.store(true, Ordering::Relaxed);
+            registry::record("MFG Unlocker (winmm.dll)", None, Status::Loaded);
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
             eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
         }
         Err(code) => {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
+            registry::record("MFG Unlocker (winmm.dll)", None, Status::Failed(code));
             eprintln!("MFG Unlocker did not load (Windows error {code}): running without it.");
         }
     }
@@ -106,7 +128,9 @@ pub fn load_mods() {
     }
 
     let mut seen_names: HashSet<String> = HashSet::new();
-    let mut dlls: Vec<PathBuf> = Vec::new();
+    let mut dlls: Vec<(PathBuf, bool)> = Vec::new();
+    registry::set_dirs(&dirs);
+    let disabled = registry::read_disabled_in(&dirs);
 
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -125,24 +149,37 @@ pub fn load_mods() {
         found.sort();
         for path in found {
             if let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
-                if seen_names.insert(file_name) {
-                    dlls.push(path);
-                }
+                let first = seen_names.insert(file_name);
+                dlls.push((path, first));
             }
         }
     }
 
-    for dll in dlls {
+    for (dll, first) in dlls {
+        let file = dll.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let dir = dll.parent();
+        if disabled.contains(&file.to_ascii_lowercase()) {
+            registry::record(&file, dir, Status::Disabled);
+            tracing::info!(path = %dll.display(), "mod disabled by {}", registry::DISABLED_FILE);
+            continue;
+        }
+        if !first {
+            registry::record(&file, dir, Status::Duplicate);
+            tracing::info!(path = %dll.display(), "mod skipped: same file name loaded from an earlier folder");
+            continue;
+        }
         let name = dll
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         match load_library(&dll) {
             Ok(()) => {
+                registry::record(&file, dir, Status::Loaded);
                 tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
                 eprintln!("Mod {name} loaded ({}).", dll.display());
             }
             Err(code) => {
+                registry::record(&file, dir, Status::Failed(code));
                 tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
                 eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
             }

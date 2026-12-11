@@ -54,8 +54,9 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 const NO_SWAP_CHAIN: u32 = 1 << 3;
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
-/// (4.0.2).
+/// (4.0.2), with fallback to 4.0.1 for runtimes that reject 4.0.2.
 const HEADERS_VERSION: u32 = (4 << 22) | 2;
+const HEADERS_VERSION_401: u32 = (4 << 22) | 1;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
@@ -222,6 +223,13 @@ fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
 }
 
+/// The size of the picture texture: the input the frame's rectangle is in.
+fn picture_size(picture: &ID3D12Resource) -> [u32; 2] {
+    // SAFETY: a live texture.
+    let desc = unsafe { picture.GetDesc() };
+    [desc.Width as u32, desc.Height]
+}
+
 /// The FSR input size and scene rectangle. With AMD's proxy the input is the
 /// composited back buffer, which may be larger than the game's picture.
 pub(crate) fn frame_geometry(
@@ -361,7 +369,7 @@ pub(crate) fn wrap(
     };
     let mut handle: ffx::Context = std::ptr::null_mut();
     // SAFETY: descriptions that live until the call returns; a live swap chain and queue.
-    let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+    let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) } };
     if result != OK || handle.is_null() || raw.is_null() {
         // What `raw` holds now is not ours: the runtime released the layer's swap chain.
         tracing::warn!(result, "FSR frame generation: AMD's swap chain could not be made; the layer makes its own again");
@@ -636,7 +644,8 @@ impl Drop for Context {
         let Some(api) = ffx::api() else { return };
         // Every list of ours that named the context has run.
         // SAFETY: a context the runtime made.
-        let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
+        // Traced as its making is, so the tracer's sum for the contexts is what they hold now.
+        let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) } };
         if result != OK {
             tracing::warn!(result, "FSR frame generation: the context could not be destroyed");
         }
@@ -686,11 +695,11 @@ impl Context {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         // One creation, with the chain made anew for it: the version of the headers, the
         // pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
-        let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
+        let create = |pin: Option<u64>, headers_ver: u32| -> Result<(u32, ffx::Context), String> {
             let mut backend = ffx::backend().ok_or("no host device")?;
             let mut over = OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header }, id: pin.unwrap_or(0) };
             let after: *mut Header = if pin.is_some() { &mut over.header } else { &mut backend.header };
-            let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: HEADERS_VERSION };
+            let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: headers_ver };
             let mut desc = CreateDesc {
                 header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
                 flags,
@@ -701,15 +710,23 @@ impl Context {
             let mut handle: ffx::Context = std::ptr::null_mut();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) } };
+            Ok((result, handle))
+        };
+        let create_with_fallback = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
+            let (result, handle) = create(pin, HEADERS_VERSION)?;
+            if result == ffx::PARAMETER {
+                tracing::info!("FSR frame generation: runtime rejected headers 4.0.2 (PARAMETER); retrying with 4.0.1");
+                return create(pin, HEADERS_VERSION_401);
+            }
             Ok((result, handle))
         };
         let pinned = pinned_version();
-        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
+        let (mut result, mut handle) = create_with_fallback(pinned.as_ref().map(|(id, _)| *id))?;
         if pinned.is_some() && (result != OK || handle.is_null()) {
             // The pin refused: the runtime's own pick, as without the switch.
             tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
-            (result, handle) = create(None)?;
+            (result, handle) = create_with_fallback(None)?;
         }
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
@@ -727,6 +744,14 @@ impl Context {
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
+        // Between the letterbox bars of a cutscene, inside the scene's rectangle. Read on the picture
+        // shown: the colour without the interface has the scene under the last rows of the bars, which
+        // the title's last draw covers.
+        let size = picture_size(f.picture);
+        let rect = crate::fgbars::within(f.rect, crate::fgbars::rect(list, f.picture, size));
+        if let Some(output) = f.output {
+            crate::fgbars::copy_bars(list, f.picture, output, rect, size);
+        }
         let mut handle = self.handle;
         // Under AMD's swap chain it generates and shows the frame itself:
         // the context goes onto it, with the callback that records the
@@ -747,7 +772,7 @@ impl Context {
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: own_flags,
             only_generated: false,
-            rect: f.rect,
+            rect,
             frame,
         };
         if onto {
@@ -804,7 +829,7 @@ impl Context {
             // as they are in the runtime's linear colour.
             transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
             luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
-            rect: f.rect,
+            rect,
             frame,
         };
         // SAFETY: as above.

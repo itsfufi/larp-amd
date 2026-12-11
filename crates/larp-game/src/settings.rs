@@ -59,6 +59,12 @@ pub enum Target {
     FirstPerson,
     /// Mouse and keyboard as in Darner (`larp_hle` `gameinput::mnk`): 0 off, 1 on.
     DarnerMouse,
+    /// Experimental radar placement on native ultrawide output
+    /// (`larp_gpu::hud_layout`): 0 centered, 1 at the screen's edges.
+    HudPlacement,
+    /// Experimental radar size on native ultrawide output
+    /// (`larp_gpu::hud_layout`): 0.5 to 1.5, anchored at the bottom left.
+    HudScale,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -88,6 +94,8 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
+            Target::HudPlacement => Some("centered"),
+            Target::HudScale => Some("100%"),
         }
     }
 
@@ -108,6 +116,8 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
+            | Target::HudPlacement
+            | Target::HudScale
             | Target::Language => false,
         }
     }
@@ -226,11 +236,12 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[
             c("en", 0.0),
             c("de", 1.0),
-            c("fr", 2.0),
-            c("pl", 3.0),
-            c("tr", 4.0),
-            c("zh-CN", 5.0),
-            c("zh-TW", 6.0),
+            c("es", 2.0),
+            c("fr", 3.0),
+            c("pl", 4.0),
+            c("tr", 5.0),
+            c("zh-CN", 6.0),
+            c("zh-TW", 7.0),
         ],
         when: When::Now,
         env: Some("LARP_LANGUAGE"),
@@ -324,6 +335,26 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_SHARPENING"),
     },
     Setting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "Where the HUD sits: centered in a 16:9 area, or spread to the screen edges.",
+        target: Target::HudPlacement,
+        choices: &[c("centered", 0.0), c("screen edges", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HUD_PLACEMENT"),
+    },
+    Setting {
+        key: "hud_scale",
+        page: Page::Picture,
+        label: "HUD scale",
+        about: "Size of the whole HUD. Its elements stay anchored to the corners of the HUD area.",
+        target: Target::HudScale,
+        choices: &[c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
+        when: When::Now,
+        env: Some("LARP_HUD_SCALE"),
+    },
+    Setting {
         key: "exposure",
         page: Page::Picture,
         label: "Exposure (EV)",
@@ -371,9 +402,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, or AMD FSR's. Either works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or MVFG, the layer's own (any card, up to 4x). Each works with either upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },

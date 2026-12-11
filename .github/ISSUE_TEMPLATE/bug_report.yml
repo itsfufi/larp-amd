@@ -5,26 +5,59 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. Before you attach a log: **it is public**. play.log contains your folder paths (for example `C:\Users\YourName\...`). Replace your name in it if you don't want it shown.
+        Thanks for reporting.
+
+        **Search first.** Many crashes are already reported: search the [open issues](https://github.com/iceboerg00/larp-amd/issues) with your exit code or crash address (for example `861b9f`, `887A0006`, `-1073741819`). If one matches, add your card, driver and logs there instead of opening a new issue.
+        - **RX 9060 XT / 9070 / 9070 XT, 4.5.1, crash at `amdxc64.dll+0x861b9f` while pipelines compile:** known regression, see [#348](https://github.com/iceboerg00/larp-amd/issues/348).
+
+        **Never run a command or script posted in a comment** (for example `iex (irm ...)` in PowerShell, "cache cleaners"). Such comments are malware: report them instead. Fixes only ever come as releases of this repository.
+
+        **Your report is public.** The logs contain your folder paths (for example `C:\Users\YourName\...`). *Zip logs for a report* in the launcher (or `larp.exe zip-logs`) removes your Windows user name from them.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you report
+      options:
+        - label: I searched the open issues for my exit code or crash address and found no matching report.
+          required: true
+        - label: I use an unmodified release of this repository (or a build of its source), not a build posted in an issue or comment.
+          required: true
   - type: input
     id: build
     attributes:
       label: Build
-      description: The release you use (for example v2026.12.05-amd-4.1). BUILD.txt in the package names it.
+      description: The release you use. BUILD.txt in the package names it.
+      placeholder: v2026.12.06-amd-4.5.1
+    validations:
+      required: true
+  - type: dropdown
+    id: gpu_family
+    attributes:
+      label: Graphics card family
+      options:
+        - AMD RX 9000 (RDNA 4)
+        - AMD RX 7000 (RDNA 3)
+        - AMD RX 6000 (RDNA 2)
+        - AMD RX 5000 (RDNA 1)
+        - AMD integrated (Radeon 680M / 780M / 890M ...)
+        - NVIDIA
+        - Intel Arc
+        - Other
     validations:
       required: true
   - type: input
     id: card
     attributes:
       label: Graphics card and driver
-      description: For example "RX 6800 XT, Adrenalin 26.11.2".
+      description: The exact model and driver version.
+      placeholder: RX 9070 XT, Adrenalin 32.0.32029.2010
     validations:
       required: true
   - type: input
     id: system
     attributes:
       label: CPU, RAM, Windows version
-      description: For example "Ryzen 5 5600X, 32 GB, Windows 11 24H2".
+      placeholder: Ryzen 5 5600X, 32 GB, Windows 11 24H2
   - type: dropdown
     id: console
     attributes:
@@ -32,11 +65,30 @@ body:
       options:
         - Xbox Series X
         - Xbox Series S
+  - type: dropdown
+    id: when
+    attributes:
+      label: When does it happen?
+      options:
+        - At start, while pipelines compile
+        - When entering the world or loading a save
+        - In the world, after some time
+        - At a specific mission, place or action
+        - In a menu or the map
+        - Not a crash (picture, sound, input, performance)
+    validations:
+      required: true
+  - type: input
+    id: exit_code
+    attributes:
+      label: Exit code and crash address
+      description: The exit code from the console window, and the module and offset from play.log if there is one. Leave empty if there is none.
+      placeholder: exit -1073741819, amdxc64.dll+0x861b9f
   - type: textarea
     id: what
     attributes:
       label: What happens
-      description: What you did, what you saw, where in the game, after how long. The exit code from the console window if there is one (for example exit -2005270523).
+      description: What you did, what you saw, where in the game, after how long, and whether it happens every time.
     validations:
       required: true
   - type: textarea
@@ -48,7 +100,7 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: logs\play.log
-      description: For a crash, set "GPU crash data" to On in the launcher (gpu_debug = on), play until it crashes, close the window, then drag logs\play.log into this field.
+      label: Logs
+      description: For a crash, set "GPU crash data" to On in the launcher (gpu_debug = on, the default since 4.5.1), play until it crashes, close the window, then use *Zip logs for a report* in the launcher and drag the zip from logs\ into this field.
     validations:
       required: true

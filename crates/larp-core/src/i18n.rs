@@ -215,6 +215,8 @@ mod tests {
         assert_eq!(language_tag("en-GB"), Some("en"));
         assert_eq!(language_tag("en_US.UTF-8"), Some("en"));
         assert_eq!(language_tag("de-AT"), Some("de"));
+        assert_eq!(language_tag("es-ES"), Some("es"));
+        assert_eq!(language_tag("es-MX"), Some("es"));
         assert_eq!(language_tag("fr-CA"), Some("fr"));
         assert_eq!(language_tag("pl-PL"), Some("pl"));
         assert_eq!(language_tag("tr-TR"), Some("tr"));
@@ -278,7 +280,7 @@ mod tests {
     #[test]
     fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
         let english = &CATALOGS[ENGLISH];
-        assert_eq!(CATALOGS.len(), 7, "expected 7 bundled languages");
+        assert_eq!(CATALOGS.len(), 8, "expected 8 bundled languages");
         let mut seen_names = Vec::<&str>::new();
         for locale in CATALOGS {
             for id in std::iter::once(locale.tag).chain(locale.aliases.iter().copied()) {

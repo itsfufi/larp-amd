@@ -1,0 +1,20 @@
+name: Feature request
+description: Suggest a new option or an improvement.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search the [open issues and pull requests](https://github.com/iceboerg00/larp-amd/issues?q=is%3Aopen) first: if the idea is already there, add a thumbs-up or your use case to it instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What you would like
+      description: What it should do, and where (launcher, F9 or F10 menu, options.ini, ...).
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: The problem it solves for you, and your card if it matters.

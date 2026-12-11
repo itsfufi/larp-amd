@@ -117,23 +117,77 @@ fn free(pooled: Arc<Pooled>) {
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
 
+/// Retire one unused allocator per interval to spread the cost of destroying
+/// driver command pools. Only reset allocators with no outstanding leases
+/// enter FREE. The free list normally reuses its newest entry first.
+pub(crate) fn trim_idle(frame: u64) {
+    const CHECK_INTERVAL: u64 = 30;
+    const MAX_IDLE_FRAMES: u64 = 180;
+    if frame % CHECK_INTERVAL != 0 {
+        return;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("LARP_TRIM_IDLE_ALLOCATORS").is_ok_and(|s| s == "1")) {
+        return;
+    }
+    let retired = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        free.iter_mut().find_map(|pool| {
+            let at = pool.iter().position(|p| frame.saturating_sub(lock(p).frame) >= MAX_IDLE_FRAMES)?;
+            Some(pool.remove(at))
+        })
+    };
+    if retired.is_some() {
+        tracing::debug!(frame, "command allocators: retired one idle allocator");
+    }
+}
+
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
     by_kind: [Vec<Arc<Pooled>>; 2],
 }
 
+fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
+    for item in items.drain(..) {
+        consume(item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drain_preserving_capacity;
+
+    #[test]
+    fn draining_allocators_keeps_the_per_kind_vector_allocation() {
+        let mut allocators = Vec::with_capacity(8);
+        allocators.extend([1, 2, 3]);
+        let allocation = allocators.as_ptr();
+        let capacity = allocators.capacity();
+        let mut released = Vec::new();
+
+        drain_preserving_capacity(&mut allocators, |allocator| released.push(allocator));
+
+        assert_eq!(released, [1, 2, 3]);
+        assert!(allocators.is_empty());
+        assert_eq!(allocators.as_ptr(), allocation);
+        assert_eq!(allocators.capacity(), capacity);
+    }
+}
+
 impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
-        for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
-            let mut state = lock(&pooled);
-            state.taken = false;
-            if state.leases == 0 {
-                drop(state);
-                free(pooled);
-            }
+        for kind in &mut self.by_kind {
+            drain_preserving_capacity(kind, |pooled| {
+                let mut state = lock(&pooled);
+                state.taken = false;
+                if state.leases == 0 {
+                    drop(state);
+                    free(pooled);
+                }
+            });
         }
     }
 }
@@ -213,7 +267,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             };
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+            let allocator: ID3D12CommandAllocator = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::CommandAllocator); unsafe { host.device.CreateCommandAllocator(KINDS[kind]) } }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
             Arc::new(Pooled { allocator, kind, state: Mutex::default() })
         }
@@ -236,14 +290,14 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
 pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })
+    open_with(kind, |allocator| { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::CommandList); unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) } })
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
 pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
     use windows::core::Interface;
     // SAFETY: plain object creation.
-    unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
+    { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::CommandList); unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) } }
 }
 
 const USED: usize = 0;

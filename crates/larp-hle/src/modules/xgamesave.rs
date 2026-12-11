@@ -283,6 +283,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         }
     }
     out.sort();
+    out.dedup();
     out
 }
 
@@ -407,7 +408,7 @@ impl Provider {
 fn remaining(root: &Path) -> u64 {
     QUOTA
         .saturating_sub(used_bytes(root))
-        .min(storage::disk_free(root))
+        .min(storage::disk_free(root).unwrap_or(0))
 }
 
 /// Why an update writing `written` bytes, `replaced` of them over blobs it
@@ -478,7 +479,7 @@ impl Update {
             changed.map(|(_, size)| size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
-        let free = storage::disk_free(root);
+        let free = storage::disk_free(root).unwrap_or(0);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
             return hr;
         }
@@ -526,6 +527,66 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
     assert_eq!(names, ["a", "b"]);
     assert_eq!(blobs[1].1, b"second");
     assert_eq!(found.len(), 1, "{found:?}");
+}
+
+/// A blob of the old layout that cannot be read now (another program
+/// holds it open) stops the move: the old folder stays as it is, and the
+/// move is made whole at a later open. Before, the blob was left out of the
+/// new version, and the next open deleted the old folder with it.
+#[cfg(all(test, windows))]
+#[test]
+fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-migrate-{}-{unique}", std::process::id()));
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"first").unwrap();
+    std::fs::write(old.join(file_name("b")), b"second").unwrap();
+    std::fs::write(old.join(".display"), b"Slot").unwrap();
+    {
+        // Open with no sharing, as a scanner or a backup tool may hold it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join(file_name("b")));
+        let _held = held.unwrap();
+        let _ = migrate(&root, "slot", &old);
+    }
+    let found = containers(&root);
+    let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
+    let blobs = read(&c, None);
+    let _ = std::fs::remove_dir_all(&root);
+    let blobs = blobs.expect("the container is there");
+    let names: Vec<&str> = blobs.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(blobs[1].1, b"second");
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+/// If a crash happens after `migrate` commits `v1` to the new folder and before
+/// it removes the old one, `containers` sees both folders on the next scan and
+/// must still report the container once (not double-count it in `used_bytes` or
+/// emit duplicate entries during enumeration).
+#[cfg(test)]
+#[test]
+fn crash_after_migration_commit_does_not_duplicate_container() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-mig-dedup-{}-{unique}", std::process::id()));
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"data").unwrap();
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"data"))]).unwrap();
+
+    let found = containers(&root);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0], ("slot".to_owned(), dir.clone()));
+    assert!(!old.exists(), "old folder should be removed during recovery");
+
+    // Re-create the crash-after-commit state to verify `used_bytes` does not double-count.
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"data").unwrap();
+    let used = used_bytes(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(used, 4);
 }
 
 /// Deletes a container: renamed away (one step), then removed.

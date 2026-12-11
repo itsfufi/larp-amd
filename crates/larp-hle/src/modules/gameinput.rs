@@ -36,9 +36,22 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
+/// Installs the DualSense adaptive-trigger hook when it is enabled: by default
+/// (`auto`) on when a PlayStation pad is connected, or forced with
+/// `LARP_DS_TRIGGERS=1`/`on` (`0`/`off` keeps the title's triggers).
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
+}
+
+/// The documented errors.
+/// Whether PS5 DualSense hardware effects (`LARP_DS_TRIGGERS=1|2|3` or `LARP_PS5_EFFECTS=1`) are active.
+pub fn dualsense_effects_enabled() -> bool {
+    playstation::enabled()
+}
+
+/// The most recent title `pad` object pointer passed to `apply_hook` (for `pad + 0x4c` R2 trigger readout).
+pub fn active_pad() -> usize {
+    playstation::active_pad()
 }
 
 /// The documented errors.
@@ -100,6 +113,27 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
+/// Buttons a mod holds down on pad 0 until a deadline (`larp_inject_buttons`), past any
+/// keyboard or pad gating: (mask, until).
+static INJECT: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
+
+/// Holds `mask` (pad button bits, as `A` = 0x4) on pad 0 for `ms` milliseconds.
+pub fn inject_buttons(mask: u32, ms: u32) {
+    *lock(&INJECT) = (mask, Some(Instant::now() + std::time::Duration::from_millis(u64::from(ms))));
+}
+
+fn injected_buttons() -> u32 {
+    let mut i = lock(&INJECT);
+    match i.1 {
+        Some(t) if Instant::now() < t => i.0,
+        Some(_) => {
+            *i = (0, None);
+            0
+        }
+        None => 0,
+    }
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -122,6 +156,14 @@ impl PadState {
                 .any(|v| v.abs() > 0.25)
     }
 }
+
+/// The `first_person_pad` chord (Issue #934): held whole on a host pad, the
+/// option switches the `first_person` setting and the chord's buttons do not
+/// reach the title. 0: the option is off (`none`, the default).
+static FIRST_PERSON_CHORD: AtomicU32 = AtomicU32::new(0);
+/// Per host slot: the chord was held whole at the last poll, so a hold
+/// toggles once and needs a fresh press to toggle again.
+static FIRST_PERSON_HELD: [std::sync::atomic::AtomicBool; PADS] = [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
@@ -154,8 +196,7 @@ impl Packets {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
-            HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
-            HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+            stats::host_packet(slot, steps);
         }
         // A line per press and release, with the log's own time: beside
         // the kernel's time for the same event (`evtest` on the pad) it
@@ -262,16 +303,40 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// Diagnostics: F7 captures the next frame with its targets
+/// The diagnostics keys: F7 (frame capture), F8 (pass recorder).
+#[cfg(any(test, feature = "diagnostics"))]
+const RECORD_KEYS: [u8; 2] = [0x76, 0x77];
+
+/// The keys left once the diagnostics keys in use (`taken`, in the order
+/// of [`RECORD_KEYS`]) are taken out.
+#[cfg(any(test, feature = "diagnostics"))]
+fn without_record_keys(mut keys: Vec<KeyState>, taken: [bool; 2]) -> Vec<KeyState> {
+    keys.retain(|k| !RECORD_KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
+    keys
+}
+
+/// Which diagnostics keys are in use, in the order of [`RECORD_KEYS`]:
+/// F7 while frames are captured, F8 while the pass recorder is on.
+#[cfg(any(test, feature = "diagnostics"))]
+fn record_keys_taken() -> [bool; 2] {
+    #[cfg(feature = "diagnostics")]
+    let recorder = larp_gpu::passrec::on();
+    #[cfg(not(feature = "diagnostics"))]
+    let recorder = false;
+    [larp_gpu::capture::on(), recorder]
+}
+
+/// Diagnostics: F7, while frames are captured (`LARP_CAPTURE`,
+/// `larp_gpu::capture::on`), captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
-/// title is not given a key taken here.
+/// title and the settings menu are not given a key taken here; a key not
+/// in use stays theirs (F7 also switches the first-person view).
 #[cfg(feature = "diagnostics")]
-fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const KEYS: [u8; 2] = [0x76, 0x77];
+fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, larp_gpu::passrec::on()];
-    for (i, key) in KEYS.into_iter().enumerate() {
+    let taken = record_keys_taken();
+    for (i, key) in RECORD_KEYS.into_iter().enumerate() {
         if !taken[i] {
             continue;
         }
@@ -284,8 +349,140 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
             }
         }
     }
-    keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
-    keys
+    without_record_keys(keys, taken)
+}
+
+/// Names `first_person_pad` takes for one button of a chord, as the pads
+/// carry them. `guide` and `touchpad` are named in Issue #934 but no host
+/// pad reports them (XInput has no such bits, and SDL keeps them off its
+/// pads), so they are refused with a word in the log rather than silently
+/// dropped. Triggers are not chord members either: the pads carry their
+/// levels, not pressed bits.
+fn first_person_chord(text: &str) -> Option<u32> {
+    const NAMES: [(&str, u32); 14] = [
+        ("lb", LEFT_SHOULDER),
+        ("l1", LEFT_SHOULDER),
+        ("rb", RIGHT_SHOULDER),
+        ("r1", RIGHT_SHOULDER),
+        ("ls", LEFT_STICK),
+        ("l3", LEFT_STICK),
+        ("rs", RIGHT_STICK),
+        ("r3", RIGHT_STICK),
+        ("view", VIEW),
+        ("back", VIEW),
+        ("menu", MENU),
+        ("start", MENU),
+        ("a", A),
+        ("b", B),
+    ];
+    const REFUSED: [&str; 6] = ["guide", "touchpad", "l2", "r2", "lt", "rt"];
+    let text = text.trim().to_lowercase();
+    if text.is_empty() || text == "none" {
+        return Some(0);
+    }
+    let mut chord = 0u32;
+    for (at, word) in text.split('+').enumerate() {
+        let word = word.trim();
+        if REFUSED.iter().any(|&refused| word == refused) {
+            tracing::warn!("settings: first_person_pad takes no {} here: a host pad never reports it ({})", word, if word == "guide" { "no XInput bit, and SDL keeps it off the pads" } else { "the pads carry trigger levels, not pressed bits" });
+            return None;
+        }
+        match NAMES.iter().find(|(name, _)| *name == word) {
+            Some((_, bit)) => chord |= bit,
+            None => {
+                tracing::warn!("settings: first_person_pad {} is not a button (piece {}: try lb, rb, ls, rs, view, menu, a, b)", word, at + 1);
+                return None;
+            }
+        }
+    }
+    Some(chord)
+}
+
+/// Reads the option once, from `LARP_FIRST_PERSON_PAD` (a pad player's
+/// shell) or `first_person_pad` in `controls.ini` (the gamepad player's
+/// file, beside `larp`): the same searches `gameinput::mouse` makes for
+/// its own keys. The mask goes to [`FIRST_PERSON_CHORD`].
+static CHORD_OPTION: std::sync::LazyLock<()> = std::sync::LazyLock::new(load_chord_option);
+
+/// Where a `controls.ini` may be: the explicit `LARP_CONTROLS_INI`, the
+/// package's own places, the working folder — the same order
+/// `gameinput::mouse` walks for its keys.
+fn controls_candidates() -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    if let Some(explicit) = std::env::var("LARP_CONTROLS_INI").ok().filter(|v| !v.trim().is_empty()) {
+        found.push(std::path::PathBuf::from(explicit.trim()));
+    }
+    if let Some(exe) = std::env::current_exe().ok() {
+        if let Some(root) = exe.parent().and_then(|dir| dir.parent()) {
+            found.push(root.join("controls.ini"));
+            found.push(root.join("data").join("7952987A").join("controls.ini"));
+        }
+        if let Some(bin) = exe.parent() {
+            found.push(bin.join("controls.ini"));
+        }
+    }
+    if let Some(cwd) = std::env::current_dir().ok() {
+        found.push(cwd.join("controls.ini"));
+    }
+    found
+}
+
+/// The option's text: the environment first, else the file's key; parsed
+/// into the chord mask.
+fn load_chord_option() {
+    let text = std::env::var("LARP_FIRST_PERSON_PAD")
+        .or_else(|_| std::env::var("DARNER_FIRST_PERSON_PAD"))
+        .ok()
+        .or_else(|| {
+            for path in controls_candidates() {
+                if let Ok(file) = std::fs::read_to_string(&path) {
+                    let custom = crate::modules::gameinput::mouse::parse_ini_text(&file);
+                    if let Some(value) = custom.get("first_person_pad") {
+                        return Some(value.to_string());
+                    }
+                }
+            }
+            None
+        });
+    match text.as_deref().map(first_person_chord) {
+        Some(Some(chord)) => {
+            FIRST_PERSON_CHORD.store(chord, Ordering::Relaxed);
+            if chord != 0 {
+                tracing::info!("settings: first_person_pad on: the chord switches the first-person option");
+            }
+        }
+        Some(None) => tracing::warn!("settings: first_person_pad is not a chord, the option stays off"),
+        None => {}
+    }
+}
+
+/// `first_person_pad`: held whole on a host pad, the option's chord
+/// switches the first-person option (as F7 does) and the chord's buttons
+/// do not reach the title. A hold toggles once: a second toggle needs a
+/// fresh press. While the settings menu takes the input the pads come in
+/// at rest and the chord does not fire.
+fn first_person_pad(pads: [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
+    let chord = FIRST_PERSON_CHORD.load(Ordering::Relaxed);
+    if chord == 0 {
+        return pads;
+    }
+    let mut pads = pads;
+    for (slot, maybe) in pads.iter_mut().enumerate() {
+        if let Some(pad) = maybe {
+            let held = FIRST_PERSON_HELD[slot].load(Ordering::Relaxed);
+            if pad.buttons & chord == chord {
+                if !held {
+                    FIRST_PERSON_HELD[slot].store(true, Ordering::Relaxed);
+                    crate::firstperson::set(!crate::firstperson::on());
+                    tracing::debug!("gameinput: first_person_pad chord: first person now {}", crate::firstperson::on());
+                }
+                pad.buttons &= !chord;
+            } else {
+                FIRST_PERSON_HELD[slot].store(false, Ordering::Relaxed);
+            }
+        }
+    }
+    pads
 }
 
 /// The settings menu's share of a poll (`crate::settings`): the actions
@@ -356,6 +553,33 @@ fn held_at_menu((pads, keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> ([Op
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn f7_switches_first_person_unless_frame_capture_is_on() {
+    use crate::settings as menu;
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let first_person = |keys: Vec<KeyState>| menu_poll_state(&[None; PADS], &keys).0 & menu::FIRST_PERSON;
+    // No capture folder, recorder off: F7 and F8 are left alone, and F7
+    // reaches the first-person switch.
+    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [false, false]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76, 0x77, b'W']);
+    assert_eq!(first_person(kept), menu::FIRST_PERSON);
+    // Capturing: F7 is the capture key's alone.
+    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [true, false]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x77, b'W']);
+    assert_eq!(first_person(kept), 0);
+    // Recorder on: only F8 is taken.
+    let kept = without_record_keys(vec![key(0x76), key(0x77)], [false, true]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76]);
+    // What record_keys takes: F7 only with a capture folder, so with
+    // LARP_CAPTURE unset (as in CI) F7 reaches the first-person switch.
+    let capturing = std::env::var_os("LARP_CAPTURE").is_some();
+    assert_eq!(record_keys_taken()[0], capturing);
+    if !capturing {
+        assert_eq!(first_person(without_record_keys(vec![key(0x76)], record_keys_taken())), menu::FIRST_PERSON);
     }
 }
 
@@ -679,6 +903,12 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let mut pads = first_person_pad(pads);
+        let injected = injected_buttons();
+        if injected != 0 {
+            let pad = pads[0].get_or_insert_with(PadState::default);
+            pad.buttons |= injected;
+        }
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);
@@ -824,6 +1054,7 @@ type Out = *mut *const c_void;
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     tracing::debug!("GameInputCreate: called");
+    let _ = CHORD_OPTION;
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1340,12 +1571,47 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
+            let mut state = *state;
+            state.buttons = swapped_buttons(state.buttons);
             // SAFETY: checked non-null.
-            unsafe { out.write(*state) };
+            unsafe { out.write(state) };
             true
         }
         _ => false,
     }
+}
+
+/// Button pairs swapped for the title, from `LARP_PAD_SWAP` (for example
+/// `LB:LS,RB:RS`): names A B X Y LB RB LS RS UP DOWN LEFT RIGHT VIEW MENU.
+fn swapped_buttons(buttons: u32) -> u32 {
+    static PAIRS: std::sync::LazyLock<Vec<(u32, u32)>> = std::sync::LazyLock::new(|| {
+        let bit = |n: &str| match n.trim().to_ascii_uppercase().as_str() {
+            "A" => Some(A), "B" => Some(B), "X" => Some(X), "Y" => Some(Y),
+            "LB" => Some(LEFT_SHOULDER), "RB" => Some(RIGHT_SHOULDER),
+            "LS" => Some(LEFT_STICK), "RS" => Some(RIGHT_STICK),
+            "UP" => Some(UP), "DOWN" => Some(DOWN), "LEFT" => Some(LEFT), "RIGHT" => Some(RIGHT),
+            "VIEW" => Some(VIEW), "MENU" => Some(0x1), _ => None,
+        };
+        let pairs: Vec<(u32, u32)> = std::env::var("LARP_PAD_SWAP").unwrap_or_default().split(',')
+            .filter_map(|p| p.split_once(':')).filter_map(|(a, b)| Some((bit(a)?, bit(b)?))).collect();
+        // each button in one pair at most: chained pairs (A:B,B:X) would clear each other
+        let mut used = 0u32;
+        let pairs: Vec<(u32, u32)> = pairs.into_iter().filter(|&(a, b)| {
+            let ok = a != b && (a | b) & used == 0;
+            if ok { used |= a | b; } else { tracing::warn!(a, b, "pad: LARP_PAD_SWAP pair overlaps an earlier one, ignored"); }
+            ok
+        }).collect();
+        if !pairs.is_empty() { tracing::info!(?pairs, "pad: buttons swapped (LARP_PAD_SWAP)"); }
+        pairs
+    });
+    let mut out = buttons;
+    for &(a, b) in PAIRS.iter() {
+        let (ha, hb) = (buttons & a != 0, buttons & b != 0);
+        out &= !(a | b);
+        if ha { out |= b; }
+        if hb { out |= a; }
+    }
+    out
 }
 /// Kinds our devices do not have: no count, no state.
 extern "system" fn nothing(_: *const c_void) -> usize {
@@ -1502,11 +1768,11 @@ mod host {
                 });
             });
             if slot == 0 {
-                self.ps_cache = if super::playstation::mode() == super::playstation::Mode::Off {
-                    Vec::new()
+                if super::playstation::mode() == super::playstation::Mode::Off {
+                    self.ps_cache.clear();
                 } else {
-                    super::playstation::pads()
-                };
+                    super::playstation::pads_into(&mut self.ps_cache);
+                }
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {
                 let mut state = XINPUT_STATE::default();
@@ -1564,14 +1830,30 @@ mod host {
     pub(super) fn keys() -> Vec<KeyState> {
         let mut down = Vec::new();
         if focused() {
-            // Left/right modifier keys only, as devices report them; no
-            // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
+            // Left/right modifier keys only, as devices report them. Mouse 4
+            // and 5 (0x05, 0x06) are read so bindings.ini can bind them
+            // (LARP_MOUSE_SIDE_KEYS=0: not read); the other mouse buttons
+            // (0x01-0x04) stay the seat's.
+            let side: &[u8] = if std::env::var("LARP_MOUSE_SIDE_KEYS").is_ok_and(|v| v == "0") {
+                &[]
+            } else {
+                &[0x05, 0x06]
+            };
+            let held: Vec<u8> = side
+                .iter()
+                .copied()
+                .chain(0x08..=0xFE_u8)
                 .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
                 // SAFETY: plain queries.
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect();
             down.extend(held);
+        }
+        // The mouse wheel as `WheelUp` / `WheelDown` (`super::mnk::wheel_key`).
+        if let Some(vk) = super::mnk::wheel_key(focused()) {
+            if !down.contains(&vk) {
+                down.push(vk);
+            }
         }
         down.into_iter()
             .map(|vk| KeyState {
@@ -1667,5 +1949,58 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod first_person_pad_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn chord_names_parse() {
+        assert_eq!(first_person_chord("lb+rb"), Some(RIGHT_SHOULDER | LEFT_SHOULDER));
+        assert_eq!(first_person_chord(" rs + l3 "), Some(RIGHT_STICK | LEFT_STICK));
+        assert_eq!(first_person_chord("menu+a"), Some(MENU | A));
+        assert_eq!(first_person_chord(""), Some(0));
+        assert_eq!(first_person_chord("none"), Some(0));
+    }
+
+    #[test]
+    fn chord_refuses_guide_and_shoulders_as_triggers() {
+        // The host pads never report these, so the option refuses them.
+        assert_eq!(first_person_chord("guide"), None);
+        assert_eq!(first_person_chord("touchpad"), None);
+        assert_eq!(first_person_chord("l2+rt"), None);
+        assert_eq!(first_person_chord("lb+nope"), None);
+    }
+
+    #[test]
+    fn pad_toggle_semantics() {
+        // Off: every button stays for the title and the view does not move.
+        FIRST_PERSON_CHORD.store(0, Relaxed);
+        crate::firstperson::set(false);
+        let all = MENU | A | B | X | Y | UP | DOWN | LEFT | RIGHT | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | RIGHT_STICK | VIEW;
+        let pad = |buttons: u32| PadState { buttons, left_trigger: 0., right_trigger: 0., left_x: 0., left_y: 0., right_x: 0., right_y: 0. };
+        let kept = first_person_pad([Some(pad(all)), None, None, None]);
+        assert_eq!(kept[0].unwrap().buttons, all);
+        assert!(!crate::firstperson::on());
+        // A fresh chord press toggles and swallows the chord on that poll.
+        FIRST_PERSON_CHORD.store(RIGHT_SHOULDER | LEFT_SHOULDER, Relaxed);
+        let pressed = [Some(pad(LEFT_SHOULDER | RIGHT_SHOULDER | A)), None, None, None];
+        let swallowed = first_person_pad(pressed);
+        assert!(crate::firstperson::on());
+        assert_eq!(swallowed[0].unwrap().buttons, A);
+        // Holding on the next poll keeps the view: one toggle per press...
+        let second = first_person_pad(pressed);
+        assert!(crate::firstperson::on());
+        assert_eq!(second[0].unwrap().buttons, A);
+        // ...and releasing arms the next press.
+        let released = first_person_pad([Some(pad(A)), None, None, None]);
+        assert_eq!(released[0].unwrap().buttons, A);
+        let third = first_person_pad(pressed);
+        assert!(!crate::firstperson::on());
+        assert_eq!(third[0].unwrap().buttons, A);
+        FIRST_PERSON_CHORD.store(0, Relaxed);
     }
 }

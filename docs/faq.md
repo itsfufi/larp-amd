@@ -1,76 +1,86 @@
-# Frequently Asked Questions (Community Q&A)
+# Frequently Asked Questions
 
-Answers to the most common questions from Reddit and GitHub Issues.
+Answers to the most common questions from GitHub Issues.
 
 ---
 
 ### 1. Why is `larp`'s RAM usage (~10 GB) and FPS so much better than earlier builds? How does it handle UMA?
 Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU and GPU share the same physical RAM. Earlier layers spent heavy CPU/PCIe time comparing, guarding, and mirroring memory pages every frame. `larp` avoids that overhead in four ways:
-1. **Direct Graphics Heap Feed (`heapfeed.rs`):** Feeds the title's graphics heap (`0x10340000+0xae00000`) into a single GPU buffer over the async copy queue at title announcements — no page guards, no byte-by-byte CPU diffing, and no readbacks.
+1. **Direct Graphics Heap Feed (`heapfeed.rs`):** Feeds the title's graphics heap into a single GPU buffer over the async copy queue at title announcements — no page guards, no byte-by-byte CPU diffing, and no readbacks.
 2. **D3D12 Tiled / Reserved Resources (`sparse.rs`):** Ray-tracing acceleration structures (BVH), triangle position pools, and streamed geometry use hardware tiled resources (`Tier 2+`), mapping physical VRAM tiles only where used.
 3. **Pooled Placed Textures (`texheap.rs`):** Cuts textures from 64 MB `D3D12MemAlloc` heaps within your GPU's VRAM budget.
-4. **Disk-Backed PSO Release (`pipeline/make.rs`):** Unasked graphics pipelines are compiled once to disk blobs and immediately freed from host RAM — saving **~11.7 GB of system RAM** compared to keeping all ~95,000 PSOs resident!
+4. **Disk-Backed PSO Release (`pipeline/make.rs`):** Unasked graphics pipelines are compiled once to disk blobs and immediately freed from host RAM — saving **~11.7 GB of system RAM** compared to keeping all ~95,000 PSOs resident.
 
 ---
 
-### 2. Is Ray Tracing on by default? What resolution does `series-s` vs `series-x` run at?
-- **Ray Tracing:** **Yes!** Hardware Ray Tracing (DXR `Tier 1.1+` via `bvh.rs` / `rt.rs`) is **enabled automatically** in both `series-s` and `series-x` whenever your GPU supports hardware ray tracing.
+### 2. Is Ray Tracing on by default? What resolution does Series S vs Series X run at?
+- **Ray Tracing:** **Yes.** Hardware Ray Tracing (DXR `Tier 1.1+` via `bvh.rs` / `rt.rs`) is **enabled automatically** whenever your GPU supports it.
 - **Resolution:**
-  - **`series-s.cmd`** outputs a `1920x1080` picture (upscaled via DLSS or FSR from internal render scale, e.g. 720p at Quality or 540p at Performance).
-  - **`series-x.cmd`** outputs a `3840x2160` (4K) picture (upscaled via DLSS or FSR from internal render scale, e.g. 1440p at Quality or 1080p at Performance).
+  - **Series S** outputs a `1920x1080` picture (upscaled via DLSS or FSR from internal render scale, e.g. 720p at Quality or 540p at Performance).
+  - **Series X** outputs a `3840x2160` (4K) picture (upscaled via DLSS or FSR from internal render scale, e.g. 1440p at Quality or 1080p at Performance).
   - When you press **`Alt + Enter`** for Borderless Fullscreen, the window stretches cleanly to fill your monitor.
+- The launcher's **Start** tab picks Series X on 12 GB+ cards and Series S on 8–10 GB cards when you press "Use the recommended settings for this PC".
 
 ---
 
 ### 3. How do I go Fullscreen?
 - Press **`Alt + Enter`** at any time in-game to toggle Borderless Fullscreen.
-- Or, in Enhanced `larp.exe`, add `$env:LARP_DISPLAY_MODE = 'borderless'` inside `Larp\bin\launch.ps1` to start in Borderless Fullscreen automatically every time.
+- Or set `LARP_DISPLAY_MODE=borderless` as an environment variable to start in Borderless Fullscreen automatically.
 
 ---
 
-### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
+### 4. I don't see `launcher.cmd`!
 Two possibilities:
-1. **Windows hides file extensions by default:** Look for files simply named **`configure`**, **`series-s`**, and **`series-x`** (with gear/command icons) in your `Larp\` folder.
-2. **You downloaded only the GitHub source ZIP or standalone `larp.exe`:** GitHub only hosts the open-source `larp` code and `larp.exe` binary. You must extract the base Larp runtime folder first (which contains `configure`, `series-s`, `series-x`, `bin\dlss`, `bin\fsr`, and `bin\shader-replace`), then place the Enhanced `larp.exe` inside **`Larp\bin\`**.
+1. **Windows hides file extensions by default:** Look for a file named **`launcher`** (with a gear/command icon) in your larp-amd folder.
+2. **You downloaded only the GitHub source ZIP or standalone `larp.exe`:** GitHub only hosts the open-source `larp` source code. You must download the full release package from [Releases](https://github.com/iceboerg00/larp-amd/releases/latest) (which includes `launcher.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`), then place any updated `larp.exe` inside `bin\`.
 
 ---
 
 ### 5. Do I still need NVIDIA Profile Inspector? Why did Profile Inspector not stop my crashes?
-- **With Enhanced `larp.exe`:** **No** — just run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
-- **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add `victory.exe` in step 10 instead of **`larp.exe`**! Because the executable is named **`larp.exe`**, adding `victory.exe` leaves `larp.exe` at the default 512 MiB heap (our startup `[advisor]` warns you if `larp.exe` is still at 512 MiB).
-- **Manual NVIDIA Profile Inspector steps (if using stock `larp.exe`):**
+- **With larp-amd:** **No** — just run `& "C:\path\to\larp-amd\bin\larp.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
+- **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add `victory.exe` in step 10 instead of **`larp.exe`**. Because the executable is named **`larp.exe`**, adding `victory.exe` leaves `larp.exe` at the default 512 MiB heap (the startup `[advisor]` warns you if `larp.exe` is still at 512 MiB).
+- **Manual NVIDIA Profile Inspector steps (if needed):**
   1. Open `nvidiaProfileInspector.exe`, click **Create new profile** (sun/star icon), name it `larp`.
   2. Enable the **Show unknown settings** filter icon (top bar) so hidden driver hex keys appear.
   3. Find **`0x001ABC0F`** and set it to **`0x80000000`** (2 GB, for 12 GB+ GPUs) or **`0x40000000`** (1 GB, for 8–10 GB GPUs).
-  4. Click **Add application to current profile** and select **`Larp\bin\larp.exe`** *(NOT `victory.exe`!)*.
+  4. Click **Add application to current profile** and select **`bin\larp.exe`** *(NOT `victory.exe`!)*.
   5. Click **Apply changes** (top right).
 
 ---
 
-### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
+### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU, or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
-  1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`larp.exe`** (`& "C:\path\to\Larp\bin\larp.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
-  2. Open `Larp\options.ini` and set **`stream_budget = 2000`** (or `2200`) so streamed textures don't exceed 8 GB VRAM as you drive across the map.
+  1. Verify the NVIDIA shader heap is applied to **`larp.exe`** (`& "C:\path\to\larp-amd\bin\larp.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
+  2. Open `options.ini` and set **`stream_budget = 2000`** (or `2200`) so streamed textures don't exceed 8 GB VRAM as you drive across the map.
   3. Press **`F10`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**
+  - Ensure the game and larp-amd's `cache` folder are on an **NVMe SSD** (not an HDD).
+  - After updating GPU drivers, delete the `cache` folder once so pipelines rebuild cleanly for the new driver.
   - Ensure the game and `Larp\cache` are on an **NVMe SSD** (not an HDD).
-  - After updating GPU drivers, delete `Larp\cache` once so pipelines rebuild cleanly for the new driver.
+  - After updating GPU drivers there is no need to delete `Larp\cache`: pipelines made by another driver are refused and rebuilt by themselves, while deleting the folder recompiles everything.
+  - Update to **v1.1.11+** (or **v1.1.11-amd** on AMD), which includes `drawn-pipelines.txt` hot-PSO residency (eliminates first-use driving hitches from launch #2 onward on 16–32 GB PCs), the `v1.1.9` CPU/frame-time speedups (+12% FPS, -41% spikes), the `v1.1.8` RAM leak (`#795`/`#826`) and 5-second GPU settle hitch (`#464`) fixes, and decoupled XMA audio (`#515` + `LARP_AUDIO_LOCK=1`).
+  - Optional tuning flags that **actually exist in `larp`**: `LARP_PIPELINE_WAIT_MS=8` (8 ms per-frame graphics pipeline wait budget), `LARP_KEPT_MIPS_MB=512` (8–12 GB VRAM relief), `LARP_KEEP_GRAPHICS_PIPELINES=1` (keep *all* ~100k warmed graphics PSOs — **64 GB+ RAM only**), and `LARP_WAIT_SPIN_US=50` (opt-in polling for all title-imported non-alertable single-object waits; no caller-RVA filter yet; set it in the process environment before launch; off by default, capped at 200 µs; start at 50 µs and benchmark the same route because longer spins can hurt frame time). Finite wait timeouts can be extended by the configured spin window plus one in-flight polling call. *(The older `LARP_WAIT_SPIN` name without `_US`, plus flags copied from other chats/forks such as `LARP_SUBMIT_SPLIT`, `LARP_PASSES_HOT`, `LARP_QUIET_WAITS`, `LARP_TEXTURE_ROOM_PERCENT`, or `LARP_KEEP_PIPELINES`, remain no-ops in `larp`.)*
+  - Ensure the game and `Larp\cache` are on an **NVMe SSD** (you can move `cache\pipelines` to another SSD with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini`), and optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` to stop Windows Defender from scanning 75,000 `.blob` writes.
+  - Since **v1.1.7 (#376)**, native Windows caches are automatically scoped by GPU and driver version (`blobs-windows-v1-...`), so you no longer need to manually wipe `cache\` after updating GPU drivers (though you can delete old legacy `cache\pipelines\blobs\` folders afterwards to reclaim ~6 GB).
 
 ---
 
-### 7. Copying saves crashed Larp or started a new game from scratch!
-- **Started from scratch:** You must copy **both** `saves\` **and** `storage\` into `Larp\data\7952987A\` (so you have `Larp\data\7952987A\saves\` and `Larp\data\7952987A\storage\`), with no extra nested folder.
-- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `Larp\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
+### 7. Copying saves crashed the game or started a new game from scratch!
+- **Started from scratch:** You must copy **both** `saves\` **and** `storage\` into `data\7952987A\` (so you have `data\7952987A\saves\` and `data\7952987A\storage\`), with no extra nested folder.
+- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders. Delete `data\7952987A\settings.ini` if you accidentally copied another port's settings file.
 
 ---
 
-### 8. Is FitGirl's repack the same as the raw/CyberLeek files? Does `larp` work with both?
-Yes — once unpacked, both contain the same Xbox Series `game_scarlett_master.exe` (`b99f876b...`) and `.rpf` files. Just make sure `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) is present and intact (if you paused/resumed your torrent, run a **Force Recheck** in qBittorrent).
+### 8. Does `larp-amd` work with both repack and raw files?
+Yes — once unpacked, both contain the same Xbox Series title executable and `.rpf` files. Just make sure `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) is present and intact (if you paused/resumed your torrent, run a **Force Recheck** in your torrent client).
 
 ---
 
 ### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
+- larp-amd is a fork of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) optimized for AMD Radeon GPUs (also works on NVIDIA and Intel).
+- The original source (`GPL-3.0-or-later`) was published by CNF.
+- Every single line added in larp-amd is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice), install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.
 - The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
-- The [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
+- The upstream [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
 - Every single line added in our Enhanced Fork (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.

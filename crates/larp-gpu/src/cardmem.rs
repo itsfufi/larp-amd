@@ -180,6 +180,12 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// Last available sample for logging. Calling look here could refresh the
+/// budget and reset the allocation counters just to produce a report.
+pub(crate) fn last_figures() -> Option<Figures> {
+    LOOK.try_lock().ok()?.figures
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -330,7 +336,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block()),
             mb(all.saturating_sub(pooled))
         )
     });

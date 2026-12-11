@@ -23,7 +23,7 @@ pub type Site = (usize, usize);
 
 /// A byte address: a root parameter's, plus a constant and at most one
 /// value the program computes (an index times a stride, say).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Address {
     /// Index into the layout, or [`CODE`].
     pub param: usize,
@@ -99,15 +99,24 @@ pub enum Source {
 impl Source {
     /// The sources this one picks from (itself unless a phi).
     pub fn leaves(&self) -> Vec<&Source> {
-        match self {
-            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
-                args.iter().flat_map(Source::leaves).collect()
+        fn collect<'a>(source: &'a Source, leaves: &mut Vec<&'a Source>) {
+            match source {
+                Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                    for arg in args {
+                        collect(arg, leaves);
+                    }
+                }
+                Source::LanePhi { args, .. } => {
+                    for arg in args.iter().flatten() {
+                        collect(arg, leaves);
+                    }
+                }
+                leaf => leaves.push(leaf),
             }
-            Source::LanePhi { args, .. } => {
-                args.iter().flatten().flat_map(Source::leaves).collect()
-            }
-            s => vec![s],
         }
+        let mut leaves = Vec::new();
+        collect(self, &mut leaves);
+        leaves
     }
 }
 
@@ -1935,7 +1944,7 @@ impl<'a> Tracer<'a> {
     /// itself only through a back edge).
     fn reaches(&self, from: usize, to: usize) -> bool {
         let mut seen = vec![false; self.p.blocks.len()];
-        let mut stack = self.p.blocks[from].exit.successors();
+        let mut stack = self.p.blocks[from].exit.successors().to_vec();
         while let Some(x) = stack.pop() {
             if x == to {
                 return true;

@@ -683,6 +683,25 @@ pub struct SettingsManager {
     pub set_slot: usize,
 }
 
+/// The title's own globals for the world LOD scale and the distance made of
+/// it (`larp_hle::settings` `lod_scale_once`): the scale is a f32 at
+/// +0xa15e200, reset to 1.0 by the LOD start-up (+0x1df5040, `vmovups
+/// [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a subsystem init
+/// (+0x5c7c855), while the layer's `lod_scale` option wanted another value
+/// for the whole session. The hold puts that value back where the title's
+/// per-frame consumer divides by it. The metres global at +0x6b520b0 is
+/// written only by the title's settings apply and never clobbered, so the
+/// hold never writes it.
+///
+/// The places and globals are ToLIManl/VIctory-Hydra's (ecbd78be7, "Stage 14"); the code here is ours.
+#[derive(Debug, Clone, Copy)]
+pub struct LodScale {
+    /// Offset in the image of the world LOD scale (a f32).
+    pub scale: usize,
+    /// Offset in the image of the distance made of it (a f32).
+    pub metres: usize,
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -1277,6 +1296,10 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    /// The title's world LOD scale and the metres global beside it, which
+    /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
+    /// `lod_scale`).
+    pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1284,6 +1307,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub dualsense: Option<DualSense>,
     pub first_person: Option<FirstPerson>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -1730,6 +1754,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         restart_flag_at: 0x248B,
         set_slot: 0x40,
     }),
+    // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
+    // +0x5c7c855) and the metres global it is made into. The latter is
+    // never clobbered: the hold does not write it.
+    lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -1990,33 +2018,179 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    dualsense: Some(DualSense {
+        single_slot_at: 0x619_4e18,
+        single_emitter: 0x41c_5e30,
+        dual_emitter: 0xc1_6170,
+        dual_table_at: 0x65b_4c68,
+        producer_call: DualSenseCall {
+            rva: 0xd1_ab6a,
+            bytes: [0xe8, 0xa1, 0x09, 0x00, 0x00],
+        },
+        producer: 0xd1_b510,
+        player_vehicle: 0x4dd_7540,
+        control_mode: 0x74_f3b0,
+        profile_chooser: 0xd1_bc90,
+        producer_gate: 0xd1_bab0,
+        source_find: 0xd1_b0b0,
+        source_get: 0xd1_b010,
+        component_12: 0x4ec_2d10,
+        component_17: 0x4e2_4670,
+        mix_output_step: Function {
+            rva: 0x4e5_9960,
+            entry: &[
+                0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xb1,
+                0xb0, 0x07, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        mix_manager_ptr_at: 0xa92_4088,
+        pad_haptics_id_at: 0xaa3_6944,
+    }),
     first_person: Some(FirstPerson {
-        // push r15, r14, rsi, rdi, rbx.
-        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
-        view_state: 0x507_3C20,
-        view_mode_at: 0x98,
+        text_lookup: Function {
+            rva: 0x375_80d0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        vis_check: Function {
+            rva: 0x23a_36d0,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28],
+            rip_relative: &[],
+        },
+        cond_attr_id_at: 0x98c_bba0,
+        input_call: FirstPersonCall { rva: 0x422_42de, bytes: [0xe8, 0xbd, 0x86, 0xf2, 0xfb] },
+        has_input_action: 0x014_c9a0,
+        cycle_call: FirstPersonCall { rva: 0x422_43d9, bytes: [0xe8, 0xe2, 0x01, 0x00, 0x00] },
+        cycle_view_mode: 0x422_45c0,
+        enforce_call: FirstPersonCall { rva: 0x422_4467, bytes: [0xe8, 0xb4, 0x01, 0x00, 0x00] },
+        enforce_restrictions: 0x422_4620,
+        set_view_mode: 0x571_1080,
+        gameplay_director_ptr_at: 0x99f_ece8,
+        follow_vehicle_ptr_at: 0x98c_16c0,
+        is_hood_cam: Function {
+            rva: 0x510_c6b0,
+            entry: &[0x80, 0xb9, 0xdc, 0x00, 0x00, 0x00, 0x01],
+            rip_relative: &[],
+        },
+        attach_pos: Function {
+            rva: 0x427_e590,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0xc5, 0xf8, 0x57, 0xc0],
+            rip_relative: &[],
+        },
+        head_pos: 0x427_e850,
+        pitch_offset: 0x427_f050,
     }),
 }];
 
-/// The title's first-person view, which no control of its reaches
-/// (`larp_hle::firstperson`). Seen working in this build on foot and in a
-/// car (2026-12-04, under another layer, from the same hook). What did not
-/// work there: asking for the camera's hash at the camera switch
-/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
-/// +0xBEE) leaves the camera at the hips; the class
-/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+/// A 5-byte relative `call` (`E8 rel32`) replaced in place inside
+/// `camViewModeManager::Update`.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonCall {
+    pub rva: usize,
+    pub bytes: [u8; 5],
+}
+
+impl FirstPersonCall {
+    /// Absolute RVA targeted by this `E8 rel32` call instruction.
+    pub const fn target(&self) -> usize {
+        let disp = i32::from_le_bytes([self.bytes[1], self.bytes[2], self.bytes[3], self.bytes[4]]);
+        (self.rva + 5).wrapping_add_signed(disp as isize)
+    }
+}
+
+/// Native first-person view-mode cycle (`camViewModeManager`), driver
+/// head-bone vehicle attachment (`camFirstPersonPositionBehavior`), and
+/// pause-menu Camera settings unlock (ported from ReVIctory 36463ab + 32ee289).
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
-    /// The camera selector, on the title's camera thread: it picks the
-    /// first-person camera (metadata hash 0xE7F48565, the one the phone
-    /// uses in a car) when the title's own test (title+0xB79480) finds the
-    /// view mode 2. Its arguments are not known: the hook keeps every
-    /// register.
-    pub select: Function,
-    /// Offset in the image of the accessor (no arguments) of the object
-    /// that holds the view mode, a u32 at `view_mode_at` in it.
-    pub view_state: usize,
-    pub view_mode_at: usize,
+    /// `CText::TryGet` (`FUN_1437580d0`): fallback English strings for unlocked FP settings.
+    pub text_lookup: Function,
+    /// Settings widget visibility check (`FUN_1423a36d0`): unlocks `vis_cond == 29` items.
+    pub vis_check: Function,
+    /// Global condition attribute JOAAT ID (`DAT_1498cbba0`).
+    pub cond_attr_id_at: usize,
+    /// View-toggle input check call site inside `camViewModeManager::Update`.
+    pub input_call: FirstPersonCall,
+    /// `HasInputAction` (`FUN_14014c9a0`).
+    pub has_input_action: usize,
+    /// View-mode cycle call site inside `camViewModeManager::Update`.
+    pub cycle_call: FirstPersonCall,
+    /// `CycleViewMode` (`FUN_1442245c0`).
+    pub cycle_view_mode: usize,
+    /// First-person restriction enforcement call site inside `camViewModeManager::Update`.
+    pub enforce_call: FirstPersonCall,
+    /// `EnforceFirstPersonRestrictions` (`FUN_144224620`).
+    pub enforce_restrictions: usize,
+    /// `SetViewMode` (`FUN_145711080`).
+    pub set_view_mode: usize,
+    /// Global `camGameplayDirector*` (`DAT_1499fece8`).
+    pub gameplay_director_ptr_at: usize,
+    /// Global current follow vehicle pointer (`DAT_1498c16c0`).
+    pub follow_vehicle_ptr_at: usize,
+    /// `IsHoodCam` (`FUN_14510c6b0`): suppressed while native first-person view is active.
+    pub is_hood_cam: Function,
+    /// `camFirstPersonPositionBehavior` attach position (`FUN_14427e590`).
+    pub attach_pos: Function,
+    /// Ped head/eye bone transform helper (`FUN_14427e850`).
+    pub head_pos: usize,
+    /// First-person pitch offset curve helper (`FUN_14427f050`).
+    pub pitch_offset: usize,
+}
+
+/// A 5-byte relative call (E8 rel32) replaced in place for PS5 controller hooks.
+#[derive(Debug, Clone, Copy)]
+pub struct DualSenseCall {
+    pub rva: usize,
+    pub bytes: [u8; 5],
+}
+
+impl DualSenseCall {
+    /// Absolute RVA targeted by this E8 rel32 call instruction.
+    pub const fn target(&self) -> usize {
+        let disp = i32::from_le_bytes([self.bytes[1], self.bytes[2], self.bytes[3], self.bytes[4]]);
+        (self.rva + 5).wrapping_add_signed(disp as isize)
+    }
+}
+
+/// PS5 DualSense motor rumble split curve, R2 vehicle throttle notch, and
+/// PadHaptics submix actuator streaming (ported from ReVIctory).
+#[derive(Debug, Clone, Copy)]
+pub struct DualSense {
+    /// Vtable slot holding the Xbox single-strength rumble emitter.
+    pub single_slot_at: usize,
+    /// Expected Xbox single-strength rumble emitter RVA ( x1441c5e30).
+    pub single_emitter: usize,
+    /// Two-motor rumble emitter RVA ( x140c16170).
+    pub dual_emitter: usize,
+    /// Two-motor emitter vtable RVA ( x1465b4c68).
+    pub dual_table_at: usize,
+    /// Call site invoking the vehicle trigger producer ( x140d1ab6a).
+    pub producer_call: DualSenseCall,
+    /// Vehicle trigger producer RVA ( x140d1b510).
+    pub producer: usize,
+    /// Player vehicle lookup helper ( x144dd7540).
+    pub player_vehicle: usize,
+    /// Control mode query helper ( x14074f3b0).
+    pub control_mode: usize,
+    /// Vehicle trigger profile chooser ( x140d1bc90).
+    pub profile_chooser: usize,
+    /// Vehicle trigger producer gate ( x140d1bab0).
+    pub producer_gate: usize,
+    /// Trigger source registry lookup ( x140d1b0b0).
+    pub source_find: usize,
+    /// Trigger source registry handle dereference ( x140d1b010).
+    pub source_get: usize,
+    /// Vehicle component 12 lookup ( x144ec2d10).
+    pub component_12: usize,
+    /// Vehicle component 17 lookup ( x144e24670).
+    pub component_17: usize,
+    /// Mixer per-group output step ( x144e59960).
+    pub mix_output_step: Function,
+    /// Global mix group manager pointer ( x14a924088).
+    pub mix_manager_ptr_at: usize,
+    /// Global PadHaptics group ID (u16,  x14aa36944).
+    pub pad_haptics_id_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2031,7 +2205,16 @@ mod tests {
     /// The early return's `je` is retargeted from the plain epilogue to the
     /// unlocking exit, and nothing else about the instruction changes.
     #[test]
-    fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
+    fn dualsense_call_sites_reach_their_targets() {
+    for h in HOOKS {
+        let Some(ds) = h.dualsense else { continue };
+        assert_eq!(ds.producer_call.bytes[0], 0xE8);
+        assert_eq!(ds.producer_call.target(), ds.producer);
+    }
+}
+
+#[test]
+fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
         for h in HOOKS {
             let Some(p) = h.audio_mix_unlock else { continue };
             let next = p.rva as i64 + 6;
@@ -2047,5 +2230,18 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn first_person_call_sites_reach_their_targets() {
+        for h in HOOKS {
+            let Some(fp) = h.first_person else { continue };
+            assert_eq!(fp.input_call.bytes[0], 0xE8);
+            assert_eq!(fp.input_call.target(), fp.has_input_action);
+            assert_eq!(fp.cycle_call.bytes[0], 0xE8);
+            assert_eq!(fp.cycle_call.target(), fp.cycle_view_mode);
+            assert_eq!(fp.enforce_call.bytes[0], 0xE8);
+            assert_eq!(fp.enforce_call.target(), fp.enforce_restrictions);
+        }
     }
 }

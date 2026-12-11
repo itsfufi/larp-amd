@@ -52,6 +52,8 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
+    // The log lines queued before it first (`larp_core::logging`: at most 2 s).
+    larp_core::logging::flush();
     let text = format!("{text}
 {}", title_output());
     eprint!("{text}");
@@ -103,6 +105,7 @@ pub fn report_crashes() {
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
     }
+    crate::console_insn::configure();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -154,7 +157,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     let limit = *gpr(context, pass.limit);
                     let base = gpr(context, pass.base);
                     *base = if *base <= limit {
-                        base.wrapping_add(((limit - *base) / 64 + 1) * 64)
+                        base.wrapping_add(((limit - *base) / 64 + 1).wrapping_mul(64))
                     } else {
                         base.wrapping_add(64)
                     };
@@ -463,6 +466,8 @@ unsafe fn thrown(p: &[usize]) -> String {
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+    // The log lines queued before the crash first (`larp_core::logging`: at most 2 s).
+    larp_core::logging::flush();
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
@@ -497,6 +502,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    // Said right under the address, where it is read first, and before the
+    // frames: a fault while unwinding must not lose it.
+    if to_file && let Some(lines) = known_end_lines(at) {
+        for l in lines {
+            line(l);
+        }
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -755,6 +767,12 @@ pub fn locate(address: usize) -> String {
 }
 
 fn module_of(address: usize) -> Option<String> {
+    module_and_offset(address).map(|(name, rva)| format!("{name}+{rva:#x}"))
+}
+
+/// The file name of the module `address` is in, and the address's offset
+/// in it.
+fn module_and_offset(address: usize) -> Option<(String, usize)> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -772,7 +790,22 @@ fn module_of(address: usize) -> Option<String> {
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    Some((name.to_owned(), address - module as usize))
+}
+
+/// For an end of the title whose cause is known (`hooks::known_end`), the
+/// report's lines that say it, for the user who reads the address and would
+/// otherwise look it up in the troubleshooting page.
+fn known_end_lines(at: usize) -> Option<[String; 2]> {
+    let (image, rva) = module_and_offset(at)?;
+    let end = crate::hooks::known_end(&image, rva)?;
+    Some([
+        format!("  known cause: {}", end.cause),
+        format!(
+            "  what helps: {} (docs/troubleshooting-and-crashes.md, +{rva:#x})",
+            end.what_helps
+        ),
+    ])
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -814,5 +847,83 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
+    #[repr(align(32))]
+    struct AlignedCode([u8; 32]);
+
+    #[repr(align(16))]
+    struct AlignedContext(CONTEXT);
+
+    #[test]
+    fn clwb_loop_does_not_overflow_near_u64_max() {
+        // clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13
+        let mut code = AlignedCode([0u8; 32]);
+        let loop_bytes = [
+            0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x76, 0xf3,
+        ];
+        code.0[..loop_bytes.len()].copy_from_slice(&loop_bytes);
+
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+
+        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+        ctx.0.Rip = code.0.as_ptr() as u64;
+        ctx.0.Rax = 0;
+        ctx.0.Rdx = u64::MAX - 63;
+
+        let mut ptrs = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut ctx.0,
+        };
+
+        assert!(unsafe { emulate_amd_only(&mut ptrs) });
+        assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
+        assert_eq!(ctx.0.Rax, 0);
+    }
+}
+
+#[cfg(test)]
+mod clwb_loop_tests {
+    use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
+    #[repr(align(32))]
+    struct AlignedCode([u8; 32]);
+
+    #[repr(align(16))]
+    struct AlignedContext(CONTEXT);
+
+    #[test]
+    fn clwb_loop_does_not_overflow_near_u64_max() {
+        // clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13
+        let mut code = AlignedCode([0u8; 32]);
+        let loop_bytes = [
+            0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x76, 0xf3,
+        ];
+        code.0[..loop_bytes.len()].copy_from_slice(&loop_bytes);
+
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+
+        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+        ctx.0.Rip = code.0.as_ptr() as u64;
+        ctx.0.Rax = 0;
+        ctx.0.Rdx = u64::MAX - 63;
+
+        let mut ptrs = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut ctx.0,
+        };
+
+        assert!(unsafe { emulate_amd_only(&mut ptrs) });
+        assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
+        assert_eq!(ctx.0.Rax, 0);
     }
 }

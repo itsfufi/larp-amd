@@ -1,7 +1,153 @@
 # Changelog
 
-Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
+Changes of this fork (`iceboerg00/larp-amd`) on top of [larpcity/larp](https://github.com/larpcity/larp)
+(formerly `gamingwithhomie/larp`).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Fixed
+- **HDR when the first GPU is the integrated one.** `LARP_HDR=1` read adapter 0, output 0. On a Ryzen 7 9800X3D that is the iGPU (400 nits, about 254 full frame), so the RX 9070 XT's display was never queried. The layer now walks every adapter and output and keeps the HDR output with the highest peak.
+
+### Added
+- Troubleshooting: an RX 9070 XT stays black until `wave_lanes = 32` (the next start retranslates every shader, 20 to 30 minutes). A first cutscene stalls the frame and the audio together while a new pipeline compiles (about 10 to 18 fps, gameplay still at 60, fine once cached). `LARP_PIPELINE_WAIT_MS=8` skipped a one-shot skin shader and left it glossy until the next launch with the variable unset.
+
+## [2026.12.05-amd-4.1] – 2026-12-05
+
+### Fixed
+- A GPU fault or TDR during a synchronous host submission no longer leaves the game hung with no log line in
+  release builds: that wait now runs in 1 s slices like every other GPU wait and ends the run with the
+  device-removed report. `LARP_SUBMIT_WAIT_INFINITE=1` restores the old wait.
+### Documentation
+- Troubleshooting: a clean run of `2026.12.06-amd-4.3-test1` on an RX 6600 XT (RDNA 2, 8 GiB) with
+  10 055–11 220 draws a frame and no `device removed`, the VRAM peak at 8 019 MB on the Series S
+  profile, the `12.2 fps` world frame whose 82 ms are two thirds outside the GPU, and the
+  `settings.ini` values the layer refuses (`bvh_quality = off`, `upscaler_sharpening = on`).
+- Linux/Proton: host ray tracing turns on without Microsoft's `d3dcompiler_47`. The passes of ours that
+  copy, decode and place the triangles' positions were written with `ByteAddressBuffer` methods, which Wine's
+  built-in `D3DCompile` (vkd3d-shader) lacks (`E5005 Method 'Load4' is not defined`); they now use structured
+  word buffers on the same root views, as the indirect pass does. Not yet tested in the game (#898).
+Shader recompile: yes. Translations change on AMD only (revision `amd_repeated_tests`).
+
+### Fixed
+- AMD RX 7000 (seen on an RX 7900 XTX, driver 32.0.32029.2010): ray-traced reflections and shadows
+  of people and animals showed bogus shapes (#847, #418, #613). The ray-tracing skinning step for
+  them (compute dd24ff46af3ae6ee, `CSComputeSkinningPedVelocity`) wrote no vertices: AMD's compiler
+  took a test the program makes twice (`count == 0`, around a "not found" join) the wrong way, and
+  every thread returned. On AMD the translation now folds the repeated test away
+  (`Module::thread`, part of `FACTS`); no other program of the title changes.
+### Added
+- F10 menu: a Mods page (with `LARP_MOD_MENU=1`) lists the `mods\` files and whether each loaded or failed (with the
+  Windows error), and switches one off or on for the next start through `disabled.txt` beside it; the loader skips
+  the names listed there. `disabled.txt` is honoured whether or not `LARP_MOD_MENU` is set, and a name listed in any
+  mods folder's list is off everywhere; a file with the same name in a later folder is shown as skipped.
+### Changed
+- README and docs point to this fork's releases and issues instead of upstream's, describe the
+  4.5.1 package and launcher, and no longer tell users to delete `Larp\cache` after an update:
+  translations are keyed on the translator and the driver refuses pipelines of another driver.
+- README: a warning against running commands posted in issue comments.
+- Crash report form: build, GPU family and exit code as fields, a search-first checklist; blank
+  issues off.
+
+### Added
+- CI (GitHub Actions, Windows): build, clippy and the workspace tests on every push to `main` or
+  a `hotfix/**` branch and on every pull request.
+- A feature request form (blank issues are off).
+
+## [2026.12.06-amd-4.5.1] – 2026-12-06
+
+Fixes for 4.5. Shader recompile: yes (about 16 minutes to the title screen on an RX 7800 XT with a
+5800X3D in a fresh folder). Tested on an RX 7800 XT only; not on RX 6000, RX 9000 or NVIDIA.
+
+### Known issues
+- **RX 9060 XT / 9070 / 9070 XT: crash at `amdxc64.dll+0x861b9f` while pipelines compile**
+  (exit -1073741819, #348). Comes from 4f38159 (a descriptor joined after a per-lane skip taken
+  wave-wide): AMD's shader compiler crashes on compute program `c1eee35dbc50a9ef` in that form.
+  4.5 does not have it.
+
+### Fixed
+- RX 6000: crash a few seconds into the world (0x887A0006) in the ray-traced shadow pass: a light
+  record's heap slot is traced only when it holds a ray-tracing structure (67fafdb, from
+  gamingwithhomie/larp v1.1.12-amd).
+- RX 9070 XT: crash when frame generation starts under AMD's swap chain: FSR frame generation 3.1
+  unless asked (7fdb03c).
+- RX 6800 XT: crash right after loading a save (#236): memory on the card is let go as late as in
+  4.4 again (a3c5441).
+- Water drawn as big blocks at low render resolutions: the water tile generator takes each tile's
+  slot on its own (b303146, 70dbed6).
+- Shadows and lighting (from v1.1.12-amd): shadow and raster classifiers read their tile flags as
+  integers, integer texture reads and buffer atomics typed correctly (0184c6d, 1372c3e, 254533d,
+  526e909, 63ccea5, 83b28ca, 2c939d1).
+- Borderless fullscreen showed a line of the taskbar where the swap chain is larger than the
+  monitor (649ba16, 4938612).
+- FSR frame generation stutter, flicker or black frames: paced by larp again by default (AMD's
+  swap chain stays an option).
+- Keys set on the launcher's Controls tab work: `bindings.ini` with a byte-order mark is read
+  (a3c5441).
+
+### Changed
+- A descriptor picked after a per-lane branch is used wave-wide, as on the console (4f38159; see
+  Known issues).
+- GPU crash data on by default, so the world-entry crash fix learns by itself.
+
+### Added
+- Upscaler quality "Native": full resolution, FSR or DLSS only smooths edges (f381bee).
+- Launcher: a *Game* tab with the in-game menu's (F10) settings, frame generation in one list,
+  the game's folder picked with Browse (no `configure.cmd`), *Game's anti-aliasing: Keep*.
+
+## [2026.12.06-amd-4.5] – 2026-12-06
+
+Follows 4.3-test1; 4.4 was not published and its fixes are in this release. Shader recompile: yes.
+Tested on an RX 7800 XT only.
+
+### Added
+- Intel XeSS frame generation as an option (`xess_fg`; XeSS SDK 3.0.2 downloaded once into
+  `bin\xess`, checked against its SHA-256), ported from MrEikka/jaxe.
+- AMD Radeon Anti-Lag 2 (`antilag2`), from gamingwithhomie/larp v1.1.11-amd.
+- New launcher with *Settings*, *Troubleshooting* and *Controls* tabs (`bindings.ini`).
+- F9 panel: CPU, card, RAM, session time, ray tracing, upscaler, render and output size, frame
+  generation (from MrEikka/jaxe).
+- `options.ini`: `fg_proxy`, `pipeline_hold`, `antilag2`, `xess_fg`, `no_live_quads`,
+  `amd_leave_out`, `defer_discards`.
+
+### Fixed
+- FSR frame generation without ghosting: runs through AMD's FidelityFX swap chain (`fg_proxy`),
+  ported from larp-linux.
+- Sharper picture with FSR and DLSS: the game's TAA is skipped under an external upscaler
+  (`LARP_KEEP_GAME_TAA=1` keeps it), from gamingwithhomie/larp v1.1.10.
+- More fps, fewer hitches (CPU fixes from gamingwithhomie/larp v1.1.9).
+- AMD world-entry crash (0x887A0006): the shader the card stopped in is noted and translated in
+  the safer form at the next start; the three known pixel shaders always are.
+- Faster start with a warm cache (from gamingwithhomie/larp v1.1.11).
+- From the unpublished 4.4: RX 9000 crash in the gun shop, boat mission and cutscenes
+  (`06a8af4c912176a2` left out); AMD cards told apart by device id; out of memory after 45+
+  minutes; stutter every 5 seconds; hang at busy places (from VIctory pull request 466).
+- Stability fixes from gamingwithhomie/larp v1.1.3 to v1.1.11.
+
+### Known issues
+- XeSS frame generation can drop for a moment and needs about 400 MB more video memory.
+- Changing the upscaler mode in the game hitches for 3 to 5 seconds.
+- larp uses about 11 GB of RAM.
+- Under Wine/Proton on NVIDIA: no `NVRM: Xid 109 (CTX SWITCH TIMEOUT)` / `CardWait` hang in ray-tracing
+  transitions. In-place structure updates keep `ALLOW_COMPACTION` and leave out only their post-build
+  compacted-size query; its answer comes from the last full build (port of gamingwithhomie/larp pull request
+  1690). `LARP_WINE_AS_UPDATE_QUERY=1` keeps the query; Windows unchanged.
+### Added
+- HUD placement (`centered` / `screen edges`) and HUD scale (100%, 125%, 150%), ported from
+  larpcity/larp: `F10` menu, `LARP_HUD_PLACEMENT`, `LARP_HUD_SCALE`. With `virtual_hud = on` in
+  `options.ini` (`LARP_EXPERIMENTAL_VIRTUAL_HUD=1`, Series X) they place and scale the whole HUD by a
+  new interface stage, on `3440x1440`, `5120x1440` and, for the scale, every 16:9 size (where
+  `centered` and `screen edges` are the same). The title starts on the largest stage (its interface
+  plane and pool are made once) and the chosen one is applied at a frame reset once it has settled;
+  the plane is cropped to the stage when drawn. Where the window's shape is not the output's, the
+  stage and the menu's panels follow the stretch Windows applies.
+- `5120x1440` and `3440x1440` now go through larpcity/larp's native ultrawide output
+  (`NATIVE_OUTPUT`, `ultrawide_output`); the swap chain has the chosen size, not the biggest plane's
+  (`output_mode`). `2560x1080` and `3840x1600` keep the fork's own Hor+ patches.
+
+### Not ported
+- The world-map mouse of larpcity/larp, and its render scale of 1.0 for the title's own upscaler on
+  native ultrawide output (it left no room in the title's heap: black blocks).
 
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
