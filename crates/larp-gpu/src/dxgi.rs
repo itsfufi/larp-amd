@@ -230,9 +230,9 @@ fn display_size() -> (u32, u32) {
         let asked = std::env::var("LARP_DISPLAY_SIZE").ok();
         let parsed = asked.as_deref().and_then(parse_display_size);
         if let (Some(value), None) = (&asked, parsed) {
-            tracing::warn!(value = %value, "LARP_DISPLAY_SIZE: not <width>x<height>, 3840x2160 kept");
+            tracing::warn!(value = %value, "LARP_DISPLAY_SIZE: not <width>x<height>, the output size kept");
         }
-        let size = parsed.unwrap_or((3840, 2160));
+        let size = parsed.or_else(|| larp_core::NATIVE_OUTPUT.get().copied()).unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })

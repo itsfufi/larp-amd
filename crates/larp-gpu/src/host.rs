@@ -13628,7 +13628,9 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let largest = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // The chosen output size, not the biggest plane: a 3840x2160 interface plane
+        // must not make a 5120x1440 output 5120x2160 (`output_mode`).
+        let largest = crate::output_mode::for_planes(own, over.iter().map(|plane| (plane.2, plane.3)));
         // The swap chain has the window's size (`LARP_WINDOW_SIZED=0`: the
         // largest plane's, as before): a buffer of another size is scaled by
         // the compositor, every picture is drawn at a size the screen does

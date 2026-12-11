@@ -132,6 +132,22 @@ Tested on an RX 7800 XT only.
   transitions. In-place structure updates keep `ALLOW_COMPACTION` and leave out only their post-build
   compacted-size query; its answer comes from the last full build (port of gamingwithhomie/larp pull request
   1690). `LARP_WINE_AS_UPDATE_QUERY=1` keeps the query; Windows unchanged.
+### Added
+- HUD placement (`centered` / `screen edges`) and HUD scale (100%, 125%, 150%), ported from
+  larpcity/larp: `F10` menu, `LARP_HUD_PLACEMENT`, `LARP_HUD_SCALE`. With `virtual_hud = on` in
+  `options.ini` (`LARP_EXPERIMENTAL_VIRTUAL_HUD=1`, Series X) they place and scale the whole HUD by a
+  new interface stage, on `3440x1440`, `5120x1440` and, for the scale, every 16:9 size (where
+  `centered` and `screen edges` are the same). The title starts on the largest stage (its interface
+  plane and pool are made once) and the chosen one is applied at a frame reset once it has settled;
+  the plane is cropped to the stage when drawn. Where the window's shape is not the output's, the
+  stage and the menu's panels follow the stretch Windows applies.
+- `5120x1440` and `3440x1440` now go through larpcity/larp's native ultrawide output
+  (`NATIVE_OUTPUT`, `ultrawide_output`); the swap chain has the chosen size, not the biggest plane's
+  (`output_mode`). `2560x1080` and `3840x1600` keep the fork's own Hor+ patches.
+
+### Not ported
+- The world-map mouse of larpcity/larp, and its render scale of 1.0 for the title's own upscaler on
+  native ultrawide output (it left no room in the title's heap: black blocks).
 
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
