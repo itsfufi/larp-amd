@@ -223,6 +223,13 @@ fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
 }
 
+/// The size of the picture texture: the input the frame's rectangle is in.
+fn picture_size(picture: &ID3D12Resource) -> [u32; 2] {
+    // SAFETY: a live texture.
+    let desc = unsafe { picture.GetDesc() };
+    [desc.Width as u32, desc.Height]
+}
+
 /// The FSR input size and scene rectangle. With AMD's proxy the input is the
 /// composited back buffer, which may be larger than the game's picture.
 pub(crate) fn frame_geometry(
@@ -736,6 +743,14 @@ impl Context {
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
+        // Between the letterbox bars of a cutscene, inside the scene's rectangle. Read on the picture
+        // shown: the colour without the interface has the scene under the last rows of the bars, which
+        // the title's last draw covers.
+        let size = picture_size(f.picture);
+        let rect = crate::fgbars::within(f.rect, crate::fgbars::rect(list, f.picture, size));
+        if let Some(output) = f.output {
+            crate::fgbars::copy_bars(list, f.picture, output, rect, size);
+        }
         let mut handle = self.handle;
         // Under AMD's swap chain it generates and shows the frame itself:
         // the context goes onto it, with the callback that records the
@@ -756,7 +771,7 @@ impl Context {
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: own_flags,
             only_generated: false,
-            rect: f.rect,
+            rect,
             frame,
         };
         if onto {
@@ -813,7 +828,7 @@ impl Context {
             // as they are in the runtime's linear colour.
             transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
             luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
-            rect: f.rect,
+            rect,
             frame,
         };
         // SAFETY: as above.
