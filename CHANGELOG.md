@@ -1,6 +1,7 @@
 # Changelog
 
-Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
+Changes of this fork (`iceboerg00/larp-amd`) on top of [larpcity/larp](https://github.com/larpcity/larp)
+(formerly `gamingwithhomie/larp`).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
@@ -40,6 +41,93 @@ Shader recompile: yes. Translations change on AMD only (revision `amd_repeated_t
   Windows error), and switches one off or on for the next start through `disabled.txt` beside it; the loader skips
   the names listed there. `disabled.txt` is honoured whether or not `LARP_MOD_MENU` is set, and a name listed in any
   mods folder's list is off everywhere; a file with the same name in a later folder is shown as skipped.
+### Changed
+- README and docs point to this fork's releases and issues instead of upstream's, describe the
+  4.5.1 package and launcher, and no longer tell users to delete `Larp\cache` after an update:
+  translations are keyed on the translator and the driver refuses pipelines of another driver.
+- README: a warning against running commands posted in issue comments.
+- Crash report form: build, GPU family and exit code as fields, a search-first checklist; blank
+  issues off.
+
+### Added
+- CI (GitHub Actions, Windows): build, clippy and the workspace tests on every push to `main` or
+  a `hotfix/**` branch and on every pull request.
+- A feature request form (blank issues are off).
+
+## [2026.12.06-amd-4.5.1] – 2026-12-06
+
+Fixes for 4.5. Shader recompile: yes (about 16 minutes to the title screen on an RX 7800 XT with a
+5800X3D in a fresh folder). Tested on an RX 7800 XT only; not on RX 6000, RX 9000 or NVIDIA.
+
+### Known issues
+- **RX 9060 XT / 9070 / 9070 XT: crash at `amdxc64.dll+0x861b9f` while pipelines compile**
+  (exit -1073741819, #348). Comes from 4f38159 (a descriptor joined after a per-lane skip taken
+  wave-wide): AMD's shader compiler crashes on compute program `c1eee35dbc50a9ef` in that form.
+  4.5 does not have it.
+
+### Fixed
+- RX 6000: crash a few seconds into the world (0x887A0006) in the ray-traced shadow pass: a light
+  record's heap slot is traced only when it holds a ray-tracing structure (67fafdb, from
+  gamingwithhomie/larp v1.1.12-amd).
+- RX 9070 XT: crash when frame generation starts under AMD's swap chain: FSR frame generation 3.1
+  unless asked (7fdb03c).
+- RX 6800 XT: crash right after loading a save (#236): memory on the card is let go as late as in
+  4.4 again (a3c5441).
+- Water drawn as big blocks at low render resolutions: the water tile generator takes each tile's
+  slot on its own (b303146, 70dbed6).
+- Shadows and lighting (from v1.1.12-amd): shadow and raster classifiers read their tile flags as
+  integers, integer texture reads and buffer atomics typed correctly (0184c6d, 1372c3e, 254533d,
+  526e909, 63ccea5, 83b28ca, 2c939d1).
+- Borderless fullscreen showed a line of the taskbar where the swap chain is larger than the
+  monitor (649ba16, 4938612).
+- FSR frame generation stutter, flicker or black frames: paced by larp again by default (AMD's
+  swap chain stays an option).
+- Keys set on the launcher's Controls tab work: `bindings.ini` with a byte-order mark is read
+  (a3c5441).
+
+### Changed
+- A descriptor picked after a per-lane branch is used wave-wide, as on the console (4f38159; see
+  Known issues).
+- GPU crash data on by default, so the world-entry crash fix learns by itself.
+
+### Added
+- Upscaler quality "Native": full resolution, FSR or DLSS only smooths edges (f381bee).
+- Launcher: a *Game* tab with the in-game menu's (F10) settings, frame generation in one list,
+  the game's folder picked with Browse (no `configure.cmd`), *Game's anti-aliasing: Keep*.
+
+## [2026.12.06-amd-4.5] – 2026-12-06
+
+Follows 4.3-test1; 4.4 was not published and its fixes are in this release. Shader recompile: yes.
+Tested on an RX 7800 XT only.
+
+### Added
+- Intel XeSS frame generation as an option (`xess_fg`; XeSS SDK 3.0.2 downloaded once into
+  `bin\xess`, checked against its SHA-256), ported from MrEikka/jaxe.
+- AMD Radeon Anti-Lag 2 (`antilag2`), from gamingwithhomie/larp v1.1.11-amd.
+- New launcher with *Settings*, *Troubleshooting* and *Controls* tabs (`bindings.ini`).
+- F9 panel: CPU, card, RAM, session time, ray tracing, upscaler, render and output size, frame
+  generation (from MrEikka/jaxe).
+- `options.ini`: `fg_proxy`, `pipeline_hold`, `antilag2`, `xess_fg`, `no_live_quads`,
+  `amd_leave_out`, `defer_discards`.
+
+### Fixed
+- FSR frame generation without ghosting: runs through AMD's FidelityFX swap chain (`fg_proxy`),
+  ported from larp-linux.
+- Sharper picture with FSR and DLSS: the game's TAA is skipped under an external upscaler
+  (`LARP_KEEP_GAME_TAA=1` keeps it), from gamingwithhomie/larp v1.1.10.
+- More fps, fewer hitches (CPU fixes from gamingwithhomie/larp v1.1.9).
+- AMD world-entry crash (0x887A0006): the shader the card stopped in is noted and translated in
+  the safer form at the next start; the three known pixel shaders always are.
+- Faster start with a warm cache (from gamingwithhomie/larp v1.1.11).
+- From the unpublished 4.4: RX 9000 crash in the gun shop, boat mission and cutscenes
+  (`06a8af4c912176a2` left out); AMD cards told apart by device id; out of memory after 45+
+  minutes; stutter every 5 seconds; hang at busy places (from VIctory pull request 466).
+- Stability fixes from gamingwithhomie/larp v1.1.3 to v1.1.11.
+
+### Known issues
+- XeSS frame generation can drop for a moment and needs about 400 MB more video memory.
+- Changing the upscaler mode in the game hitches for 3 to 5 seconds.
+- larp uses about 11 GB of RAM.
 
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 

@@ -1,1 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
+contact_links:
+  - name: "Known issue: RX 9000 crash at amdxc64.dll+0x861b9f in 4.5.1"
+    url: https://github.com/iceboerg00/larp-amd/issues/348
+    about: RX 9060 XT / 9070 / 9070 XT crashing while pipelines compile on 4.5.1. Add your report there.
+  - name: Troubleshooting, exit codes and crash offsets
+    url: https://github.com/iceboerg00/larp-amd/blob/main/docs/troubleshooting-and-crashes.md
+    about: Fixes for the common exit codes, before you open a report.

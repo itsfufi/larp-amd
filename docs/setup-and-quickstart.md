@@ -106,6 +106,15 @@ Whenever you:
 - Update `larp.exe` to a new release,
 
 **delete the `cache` folder** inside your larp-amd folder before launching. Old cached pipeline blobs can cause stutters or repeat crashes. *(Deleting `cache` never touches your saves — saves live in `data\`.)*
+## 3. Updating GPU Drivers or `larp.exe` (Shader Cache)
+
+You do **not** need to delete `Larp\cache` after updating your GPU driver or `larp.exe`:
+- Translated shaders are kept under a key made of the translator's code and settings, so a `larp.exe` with translator fixes translates them again by itself.
+- The driver refuses compiled pipeline blobs made by another driver, adapter or build; larp then compiles those pipelines again and replaces the blobs.
+
+Deleting `Larp\cache` only forces a full recompile (it never touches your saves, which live in `Larp\data`). If you want to do it anyway, delete the folder by hand in Explorer.
+
+> **Never run a "cache cleaner" command or script posted in an issue comment** (for example `iex (irm ...)` in PowerShell). Such comments are malware; report them instead.
 
 ---
 
@@ -137,3 +146,26 @@ cargo build --release -p larp
 ```
 
 Copy `target\release\larp.exe` into the `bin\` folder of a release package. Every `LARP_*` environment variable is listed in [docs/environment-variables.md](environment-variables.md).
+1. Close **AmericasLauncher**.
+2. Open `<AmericasLauncher>\Data\runners.json` in Notepad.
+3. Add a comma `,` after the last `}` entry before the closing `]`, and add:
+   ```json
+   {
+     "id": "larp",
+     "name": "Larp (AMD)",
+     "gitUrl": "https://github.com/iceboerg00/larp-amd.git",
+     "dependencies": [
+       { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
+       { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
+       { "name": "Rust (rustup)", "wingetId": "Rustlang.Rustup", "check": "command:rustup" }
+     ],
+     "buildCommands": [
+       "cargo build --release -p larp"
+     ],
+     "exe": "target\\release\\larp.exe",
+     "launchArgs": "run \"{gameExe}\" --execute",
+     "notes": "larp-amd, the AMD fork of larp.",
+     "recommended": {}
+   }
+   ```
+4. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.

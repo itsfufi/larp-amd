@@ -14,6 +14,10 @@ The launcher's **Problems** tab has one-button fixes for the most common symptom
 | **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | Fixed in larp-amd 4.6. On older builds: **Problems → Shader wave width → 32** in the launcher. **Delete `cache`** and relaunch. |
 | **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use Series S in the launcher and set `stream_budget = 2500` in `options.ini`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `data\7952987A\crashes.log` against **Section 3** below. (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Pick Series S in the launcher and lower `stream_budget`. |
+| **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | At `amdxc64.dll+0x861b9f` with 4.5.1: known regression, see [#348](https://github.com/iceboerg00/larp-amd/issues/348) and **Section B** below. Deleting `Larp\cache` does not fix it. |
+| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
 
@@ -30,6 +34,8 @@ The launcher's **Problems** tab has one-button fixes for the most common symptom
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Set the console to **Series S** in the launcher's Start tab (Series X allocates significantly larger heaps and ray-tracing pools).
   - Delete the `cache` folder after updating drivers or `larp.exe`.
+  - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
+  - No need to delete `Larp\cache` after updating drivers or `larp.exe`: changed translations and pipelines of another driver are rebuilt by themselves.
   - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
   - **Removed a few seconds after entering the world, every run (`0x887A0006`):** from the AMD build the pixel shaders that triggered this are translated in another form by default (`LARP_NO_LIVE_QUADS`, #353). The log says so at start: `shader translation: killed pixels leave at the kill, not with their quad`. If that line is missing on an AMD card, the wrong build is running. The first start after updating translates the shaders and recompiles most pipelines once.
 
@@ -63,7 +69,10 @@ for most of the run and **FSR 2x on and off three times inside the game**.
   RX 6000 run.
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
-- **Cause:** AMD's `amdxc64.dll` shader compiler had two null-pointer crashes on RDNA 3/4 drivers:
+- **4.5.1 crashes at `amdxc64.dll+0x861b9f` while pipelines compile (known regression, [#348](https://github.com/iceboerg00/larp-amd/issues/348)):**
+  - **Cause:** 4.5.1 takes a descriptor joined after a per-lane skip wave-wide (commit `4f38159`); AMD's shader compiler crashes on what that makes of compute program `c1eee35dbc50a9ef`, although its DXIL validates. 4.5 does not have the change.
+  - **What to do:** use 4.5 until a release with the fix is out, and follow #348 (add your card, driver and logs there rather than opening a new issue). The cache is not the cause: deleting `Larp\cache` does not help, and no script posted in a comment does either.
+- **Older builds:** AMD's `amdxc64.dll` shader compiler had two null-pointer crashes on RDNA 3/4 drivers, fixed in current releases:
   1. When a buffer's `getDimensions` size query shared a uniform heap handle with the buffer's loads.
   2. When compiling pixel shader `cad3ecfdcdcf2a7d` (breakable-glass alpha prepass).
 - **Fix:**
@@ -72,6 +81,7 @@ for most of the run and **FSR 2x on and off three times inside the game**.
   3. Relaunch from the launcher.
   4. On older builds without the fix: set **Problems → Shader wave width → 32** in the launcher.
   5. If a specific shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
+- If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
 
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
 - **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
@@ -157,6 +167,9 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - Fixed in larp-amd — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion along with XMA2 overlap-buffer carry/resume. Update to the [latest release](https://github.com/iceboerg00/larp-amd/releases/latest).
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F10` or in the launcher's Graphics tab.)*
 - **Windows Defender Flagging `larp.exe` / the zip:**
+  - **Fixed in current [releases](https://github.com/iceboerg00/larp-amd/releases/latest)** (upstream `v2026.12.05-enhanced-v5`) — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `larp-formats`). Replace `Larp\bin\larp.exe` with the latest release.
+  - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F10`.)*
+- **Windows Defender Flagging `larp.exe` / `larp.zip`:**
   - False positive: `larp.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p larp` yourself.
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**
   - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without mesh shaders (GTX 10-series, GTX 16-series, RX 5000, Vega) are not supported.
@@ -179,3 +192,9 @@ If your issue isn't solved above, bundle your logs safely (this **automatically 
    - The `larp-logs-*.zip` file
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
    - Which **console** you play as (Series X or Series S)
+2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
+3. **Search the [open issues](https://github.com/iceboerg00/larp-amd/issues) first** with your exit code or crash address (for example `861b9f`); if one matches, add your report there.
+4. Otherwise open a **[new issue](https://github.com/iceboerg00/larp-amd/issues/new/choose)** with the crash report form and attach:
+   - The `larp-logs-*.zip` file
+   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
+   - The console you picked (**Series S** or **Series X**)
