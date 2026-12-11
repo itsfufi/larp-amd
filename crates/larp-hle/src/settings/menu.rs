@@ -46,8 +46,8 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; VIEWS.len()],
+    top: [usize; VIEWS.len()],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -61,12 +61,46 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+/// What a menu page shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// The settings of one page of the settings file.
+    Settings(Page),
+    /// The mods the loader found; shown only with `LARP_MOD_MENU=1`.
+    Mods,
+}
+
+/// Every page there can be, in tab order, and how many the menu has at most.
+const VIEWS: [View; 3] = [View::Settings(Page::Picture), View::Settings(Page::Untested), View::Mods];
+
+fn mods_page_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MOD_MENU").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The pages the menu has: a tab each.
+fn views() -> &'static [View] {
+    if mods_page_enabled() { &VIEWS } else { &VIEWS[..2] }
+}
+
+/// The page before or after `page`, wrapping.
+fn step_page(page: usize, forward: bool) -> usize {
+    let n = views().len();
+    if forward { (page + 1) % n } else { (page + n - 1) % n }
+}
+
+/// The settings page `page` shows, if it is one.
+fn settings_page(page: usize) -> Option<Page> {
+    match views().get(page) {
+        Some(View::Settings(p)) => Some(*p),
+        _ => None,
+    }
+}
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page])
+        .filter(|&i| settings_page(page) == Some(s.opts[i].def.page))
         .collect()
 }
 
@@ -154,6 +188,9 @@ fn close(s: &mut State) {
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if views()[page] == View::Mods {
+        return act_mods(s, act);
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -177,9 +214,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = step_page(page, false);
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = step_page(page, true);
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -193,6 +230,38 @@ fn act_on(s: &mut State, act: u32) {
     }
     // The cursor's row stays in view.
     let page = s.menu.page;
+    let at = s.menu.cursor[page];
+    let top = &mut s.menu.top[page];
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
+    }
+}
+
+/// Keys on the mods page: the list scrolls, Enter flips the mod's entry in its disabled list.
+fn act_mods(s: &mut State, act: u32) {
+    let mods = larp_core::mods::snapshot();
+    let page = s.menu.page;
+    let at = s.menu.cursor[page].min(mods.len().saturating_sub(1));
+    if act & UP != 0 && !mods.is_empty() {
+        s.menu.cursor[page] = (at + mods.len() - 1) % mods.len();
+    } else if act & DOWN != 0 && !mods.is_empty() {
+        s.menu.cursor[page] = (at + 1) % mods.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = step_page(page, false);
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = step_page(page, true);
+    } else if act & CONFIRM != 0 && !mods.is_empty() {
+        s.menu.note = match larp_core::mods::toggle(at) {
+            Ok(Some(_)) => Some(larp_core::i18n::text("menu.mods.restart").to_owned()),
+            Ok(None) => Some(larp_core::i18n::text("menu.mods.no_list").to_owned()),
+            Err(e) => Some(larp_core::i18n::format("menu.mods.not_written", &[&e])),
+        };
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
     let at = s.menu.cursor[page];
     let top = &mut s.menu.top[page];
     if at < *top {
@@ -334,18 +403,17 @@ fn setting_about(def: &larp_game::settings::Setting) -> &str {
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-/// The panel for the menu as it stands, shown from the next present.
-fn show(s: &State) {
-    let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
-    let mut rows = Vec::new();
+/// The title band: the heading and a tab for each page, the shown one in brackets.
+fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = [
-        larp_core::i18n::text("menu.page.picture"),
-        larp_core::i18n::text("menu.page.untested"),
-    ];
+    let page_names: Vec<&str> = views()
+        .iter()
+        .map(|v| match v {
+            View::Settings(Page::Picture) => larp_core::i18n::text("menu.page.picture"),
+            View::Settings(Page::Untested) => larp_core::i18n::text("menu.page.untested"),
+            View::Mods => larp_core::i18n::text("menu.page.mods"),
+        })
+        .collect();
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
@@ -362,8 +430,77 @@ fn show(s: &State) {
         title.push(span(column, text, tone));
         column += width;
     }
-    rows.push(row(Band::Title, title));
-    let about_page = match PAGES[page] {
+    row(Band::Title, title)
+}
+
+/// The mods page: each mod found, what the loader did with it this run, and what the next start does.
+fn show_mods(s: &State) {
+    use larp_core::mods::Status;
+    let mods = larp_core::mods::snapshot();
+    let page = s.menu.page;
+    let at = s.menu.cursor[page].min(mods.len().saturating_sub(1));
+    let top = s.menu.top[page];
+    let mut rows = vec![title_row(page)];
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, larp_core::i18n::text("menu.page_about.mods"), Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", (at + 1).min(mods.len()), mods.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    for slot in 0..VISIBLE {
+        let Some(m) = mods.get(top + slot) else {
+            let text = if mods.is_empty() && slot == 0 { larp_core::i18n::text("menu.mods.empty") } else { "" };
+            rows.push(row(Band::Plain, vec![span(LABEL_AT, text, Tone::Dim)]));
+            continue;
+        };
+        let (status, tone) = match m.status {
+            Status::Loaded => (larp_core::i18n::text("menu.mods.loaded").to_owned(), Tone::Now),
+            Status::Failed(code) => (larp_core::i18n::format("menu.mods.failed", &[&code]), Tone::Fixed),
+            Status::Disabled => (larp_core::i18n::text("menu.mods.disabled").to_owned(), Tone::Dim),
+            Status::Duplicate => (larp_core::i18n::text("menu.mods.duplicate").to_owned(), Tone::Dim),
+        };
+        let next = match (m.dir.is_some(), m.disabled_next) {
+            (false, _) => "",
+            (true, true) => larp_core::i18n::text("menu.mods.next_off"),
+            (true, false) => larp_core::i18n::text("menu.mods.next_on"),
+        };
+        let selected = top + slot == at;
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        rows.push(row(
+            if selected { Band::Selected } else { Band::Plain },
+            vec![
+                span(LABEL_AT, m.name.clone(), label_tone),
+                span(VALUE_AT, status, tone),
+                span(WHEN_AT - 8, next, Tone::Later),
+            ],
+        ));
+    }
+    rows.push(rule());
+    let about = wrap(larp_core::i18n::text("menu.mods.about"), (COLUMNS - 2) as usize);
+    for line in about.into_iter().take(ABOUT_ROWS + EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let line = s.menu.note.clone().unwrap_or_default();
+    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    rows.push(rule());
+    rows.push(row(Band::Plain, vec![span(1, larp_core::i18n::text("menu.mods.hints"), Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
+/// The panel for the menu as it stands, shown from the next present.
+fn show(s: &State) {
+    let page = s.menu.page;
+    if views()[page] == View::Mods {
+        return show_mods(s);
+    }
+    let list = on_page(s, page);
+    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let top = s.menu.top[page];
+    let mut rows = Vec::new();
+    rows.push(title_row(page));
+    let about_page = match settings_page(page).unwrap_or(Page::Picture) {
         Page::Picture => larp_core::i18n::text("menu.page_about.picture"),
         Page::Untested => larp_core::i18n::text("menu.page_about.untested"),
     };

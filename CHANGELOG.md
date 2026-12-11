@@ -27,6 +27,11 @@ Shader recompile: yes. Translations change on AMD only (revision `amd_repeated_t
   took a test the program makes twice (`count == 0`, around a "not found" join) the wrong way, and
   every thread returned. On AMD the translation now folds the repeated test away
   (`Module::thread`, part of `FACTS`); no other program of the title changes.
+### Added
+- F10 menu: a Mods page (with `LARP_MOD_MENU=1`) lists the `mods\` files and whether each loaded or failed (with the
+  Windows error), and switches one off or on for the next start through `disabled.txt` beside it; the loader skips
+  the names listed there. `disabled.txt` is honoured whether or not `LARP_MOD_MENU` is set, and a name listed in any
+  mods folder's list is off everywhere; a file with the same name in a later folder is shown as skipped.
 
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
