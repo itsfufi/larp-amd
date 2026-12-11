@@ -4,28 +4,38 @@ larp is a compatibility layer that runs Xbox Series titles natively on Windows, 
 
 **This repository contains no game files, code or assets.** You supply your own. larp-amd is not affiliated with or endorsed by any game developer or publisher.
 
-> **This is an unofficial community fork of [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd).** It packages the pull requests still open upstream, and fixes from [LarpCity](https://github.com/larpcity/larp), into ready-to-run builds for **AMD Radeon** cards. It is not made or endorsed by the larp-amd maintainers. For the official builds, go to [upstream's releases](https://github.com/iceboerg00/larp-amd/releases/latest).
+> **This is an unofficial community fork of [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)** for **AMD Radeon** cards. It is not made or endorsed by the larp-amd maintainers. For the official builds, go to [upstream's releases](https://github.com/iceboerg00/larp-amd/releases/latest).
 
-## Builds of this fork
+## The build: larp-amd 4.6.1 community Alpha 1
 
-| Build | What is in it | Status | Download |
-|---|---|---|---|
-| **Community 4.6.1** | Official larp-amd 4.6.1 + **73** of the 130 pull requests open upstream on 11 Dec 2026 | Compiles; unit tests pass; **not tested in game** | [community-4.6.1-2026.12.11](https://github.com/itsfufi/larp-amd/releases/tag/community-4.6.1-2026.12.11) |
-| **Community 4.6.1 Alpha 1** | Community 4.6.1 + **197** fixes and optimizations cherry-picked from LarpCity `main`, chosen for **AMD** cards | Alpha, for testing; **not tested in game** | [community-4.6.1-alpha1](https://github.com/itsfufi/larp-amd/releases/tag/community-4.6.1-alpha1) |
+**[⬇ Download larp-amd-4.6.1-community-alpha1.zip](https://github.com/itsfufi/larp-amd/releases/tag/community-4.6.1-alpha1)**: one zip, ready to run, with the same install steps as the official release (below).
 
-The release notes list every pull request and commit that went in, the ones left out, and why. If a build misbehaves, compare it with the official 4.6.1. Do not report problems with these builds on the upstream repository.
+What is in it:
+- The official larp-amd **4.6.1**.
+- **73** of the pull requests open upstream on 11 Dec 2026: fixes, performance, mouse and keyboard, DualSense, ultrawide HUD, MVFG frame generation and more.
+- **197** fixes and optimizations cherry-picked from [LarpCity](https://github.com/larpcity/larp) `main`, chosen for AMD cards. Among them: AMD root signatures, wave32/wave64 shader fixes, lock-free GPU paths and the mimalloc allocator.
 
-**Branches:** `main` is upstream's code, unchanged except for this README. `community-build` is the community build's source and `alpha` is the alpha's.
+The release notes list every pull request and commit, the ones left out, and why. Tested in game on an RX 6600M (8 GB) with a Ryzen 7 5800H.
 
-**How the builds are made:**
-- Before merging, every pull request's diff was checked for malicious code: downloads, network calls, PowerShell/`iex`/`irm`, process launches, registry and Defender changes, DLL loading and binary files. New dependencies were downloaded and read.
+### Recommended settings for 8 GB cards (RX 6600 / 6600M / 6650 XT / 7600)
+
+| Setting | Value | Why |
+|---|---|---|
+| Stream budget (`options.ini` → `stream_budget`) | **3000–3500** | Below about 2500 (the automatic value on 8 GB cards), the texture pool fills up when you enter the world, and surfaces show up as rainbow-coloured garbage for a few frames. Above about 3500, watch for crashes from running out of video memory (F9 shows its use). |
+| Upscaler | **FSR Quality** (Balanced works too) | On the tested card it costs almost nothing compared with Performance. |
+| Frame generation | **XeSS 2x** | FSR 3.1 frame generation leaves trails behind the car and drags the vignette into the screen's corners when the game's own frame rate is low. XeSS handles it better. |
+
+Do not report problems with this build on the upstream repository. Use this fork's [issues](https://github.com/itsfufi/larp-amd/issues), and say whether the official 4.6.1 shows the same problem.
+
+**Branches:** `main` is upstream's code, unchanged except for this README. `alpha` is the source of this build.
+
+**How the build is made:**
+- Every pull request's diff, and the LarpCity commits, were checked for malicious code before merging: downloads, network calls, PowerShell/`iex`/`irm`, process launches, registry and Defender changes, DLL loading and binary files. New dependencies were downloaded and read.
 - Two pull requests were excluded:
   - [#332](https://github.com/iceboerg00/larp-amd/pull/332) ships prebuilt DLLs and scripts.
   - [#974](https://github.com/iceboerg00/larp-amd/pull/974) replaces the fork wholesale and adds Windows Defender exclusions.
 - `larp.exe` is cross-compiled on Linux (`x86_64-pc-windows-msvc`, see below).
 - The rest of the zip (launcher, DLLs, scripts) is the official 4.6.1 package, unchanged except for [#904](https://github.com/iceboerg00/larp-amd/pull/904) in `bin\launcher.ps1`.
-
-**[⬇ Download the community build](https://github.com/itsfufi/larp-amd/releases/tag/community-4.6.1-2026.12.11)** — one zip, ready to run. Same install steps as the official release (below).
 
 ---
 
@@ -108,7 +118,7 @@ The exe is `target/x86_64-pc-windows-msvc/release/larp.exe`. The compiled shader
 - **[larp](https://github.com/larpcity/larp)** and the **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** fork this one builds on, with their contributors.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors, the base of larp.
 - **[Darner](https://github.com/tyr0nsur/Darner)** (DualSense, button prompts, mouse camera) and **MrEikka/jaxe** (RX 6000 fixes).
-- The larp-amd maintainers, the authors of the pull requests merged into this fork's builds, and the LarpCity contributors whose commits are in the alpha: each release's notes name them.
+- The larp-amd maintainers, the authors of the pull requests merged into this fork's build, and the LarpCity contributors whose commits are in it: the release notes name them.
 - Everyone whose pull requests are in larp-amd: see the [contributors](https://github.com/iceboerg00/larp-amd/graphs/contributors) and each release's notes.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
