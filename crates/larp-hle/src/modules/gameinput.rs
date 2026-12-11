@@ -100,6 +100,27 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
+/// Buttons a mod holds down on pad 0 until a deadline (`larp_inject_buttons`), past any
+/// keyboard or pad gating: (mask, until).
+static INJECT: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
+
+/// Holds `mask` (pad button bits, as `A` = 0x4) on pad 0 for `ms` milliseconds.
+pub fn inject_buttons(mask: u32, ms: u32) {
+    *lock(&INJECT) = (mask, Some(Instant::now() + std::time::Duration::from_millis(u64::from(ms))));
+}
+
+fn injected_buttons() -> u32 {
+    let mut i = lock(&INJECT);
+    match i.1 {
+        Some(t) if Instant::now() < t => i.0,
+        Some(_) => {
+            *i = (0, None);
+            0
+        }
+        None => 0,
+    }
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -678,7 +699,12 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let (mut pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let injected = injected_buttons();
+        if injected != 0 {
+            let pad = pads[0].get_or_insert_with(PadState::default);
+            pad.buttons |= injected;
+        }
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);
@@ -1340,12 +1366,47 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
+            let mut state = *state;
+            state.buttons = swapped_buttons(state.buttons);
             // SAFETY: checked non-null.
-            unsafe { out.write(*state) };
+            unsafe { out.write(state) };
             true
         }
         _ => false,
     }
+}
+
+/// Button pairs swapped for the title, from `LARP_PAD_SWAP` (for example
+/// `LB:LS,RB:RS`): names A B X Y LB RB LS RS UP DOWN LEFT RIGHT VIEW MENU.
+fn swapped_buttons(buttons: u32) -> u32 {
+    static PAIRS: std::sync::LazyLock<Vec<(u32, u32)>> = std::sync::LazyLock::new(|| {
+        let bit = |n: &str| match n.trim().to_ascii_uppercase().as_str() {
+            "A" => Some(A), "B" => Some(B), "X" => Some(X), "Y" => Some(Y),
+            "LB" => Some(LEFT_SHOULDER), "RB" => Some(RIGHT_SHOULDER),
+            "LS" => Some(LEFT_STICK), "RS" => Some(RIGHT_STICK),
+            "UP" => Some(UP), "DOWN" => Some(DOWN), "LEFT" => Some(LEFT), "RIGHT" => Some(RIGHT),
+            "VIEW" => Some(VIEW), "MENU" => Some(0x1), _ => None,
+        };
+        let pairs: Vec<(u32, u32)> = std::env::var("LARP_PAD_SWAP").unwrap_or_default().split(',')
+            .filter_map(|p| p.split_once(':')).filter_map(|(a, b)| Some((bit(a)?, bit(b)?))).collect();
+        // each button in one pair at most: chained pairs (A:B,B:X) would clear each other
+        let mut used = 0u32;
+        let pairs: Vec<(u32, u32)> = pairs.into_iter().filter(|&(a, b)| {
+            let ok = a != b && (a | b) & used == 0;
+            if ok { used |= a | b; } else { tracing::warn!(a, b, "pad: LARP_PAD_SWAP pair overlaps an earlier one, ignored"); }
+            ok
+        }).collect();
+        if !pairs.is_empty() { tracing::info!(?pairs, "pad: buttons swapped (LARP_PAD_SWAP)"); }
+        pairs
+    });
+    let mut out = buttons;
+    for &(a, b) in PAIRS.iter() {
+        let (ha, hb) = (buttons & a != 0, buttons & b != 0);
+        out &= !(a | b);
+        if ha { out |= b; }
+        if hb { out |= a; }
+    }
+    out
 }
 /// Kinds our devices do not have: no count, no state.
 extern "system" fn nothing(_: *const c_void) -> usize {
